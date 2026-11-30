@@ -15,6 +15,8 @@ public:
     using SessionReply = std::function<void(const QString &error)>;
     explicit WecomBrowser(QWidget *parent = nullptr, const QString &profileDirectory = QString());
     ~WecomBrowser() override;
+    // GUI and standalone CLI share the current Windows user's WebView2 profile.
+    static QString defaultProfileDirectory();
     virtual void navigate(const QUrl &url);
     virtual void get(const QUrl &url, Reply reply);
     virtual void cancelRequests();
@@ -34,6 +36,10 @@ private:
     struct Impl;
     std::unique_ptr<Impl> d;
     void initialize();
+    void navigatePending();
+    void reportBrowserError(const QString &stage, long result);
+    // Releases the failed controller outside the WebView2 event callback.
+    void resetFailedBrowser(const QString &message);
     void syncBounds();
     void restoreSession();
 };
