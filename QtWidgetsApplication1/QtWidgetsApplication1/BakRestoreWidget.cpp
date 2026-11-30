@@ -71,13 +71,13 @@ BakRestoreWidget::BakRestoreWidget(QWidget* parent) : QWidget(parent)
 
     auto* stagingRow = new QHBoxLayout;
     stagingRow->addWidget(new QLabel(QStringLiteral("备份暂存"), this));
-    m_staging = namedEdit(this, "bakStaging", QStringLiteral("本机暂存目录；远程使用双方可访问的 UNC 共享目录"));
+    m_staging = namedEdit(this, "bakStaging", QStringLiteral("本机暂存目录或自定义 UNC 共享目录"));
     RestorePreferences::bindStaging(m_staging);
     m_stagingButton = new QPushButton(QStringLiteral("选择暂存目录"), this);
     stagingRow->addWidget(m_staging, 1);
     stagingRow->addWidget(m_stagingButton);
     layout->addLayout(stagingRow);
-    auto* stagingHint = new QLabel(QStringLiteral("本机优先直接读取源文件；无法访问时使用暂存目录。远程恢复需要可写入且 SQL Server 服务可读取的共享目录。修改暂存目录后可重新校验目标。"), this);
+    auto* stagingHint = new QLabel(QStringLiteral("本机优先直接读取源文件；无法访问时使用暂存目录。恢复到 211 时自动使用 \\\\192.168.1.211\\hzw，也可指定 SQL Server 能读取的 UNC 共享目录。修改暂存目录后可重新校验目标。"), this);
     stagingHint->setWordWrap(true);
     layout->addWidget(stagingHint);
     m_readButton = new QPushButton(QStringLiteral("1. 读取 BAK 清单与版本"), this);

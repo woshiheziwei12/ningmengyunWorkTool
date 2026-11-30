@@ -1,6 +1,7 @@
 ﻿#include "Common/SqlRestoreRouting.h"
 #include "Common/RestorePreferences.h"
 #include "T3RestoreWidget.h"
+#include "KisProRestoreWidget.h"
 #include "U8RestoreWidget.h"
 #include <QDebug>
 #include <QLabel>
@@ -8,8 +9,14 @@
 #include <QCryptographicHash>
 #include <QCoreApplication>
 #include <QEventLoop>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QPushButton>
+#include <QPlainTextEdit>
+#include <QCheckBox>
+#include <QSqlDatabase>
+#include <QSqlError>
+#include <QSqlQuery>
 #include <QTableWidget>
 #include <QTimer>
 #include <QScrollArea>
@@ -22,8 +29,79 @@ static T3ServerInfo serverInfo(const QString& version, int internal)
 static T3BackupSet backupSet(int major, int minor, int internal)
 { T3BackupSet set; set.databaseName="UFDATA_001_2026"; set.softwareVersionMajor=major; set.softwareVersionMinor=minor; set.databaseVersion=internal; return set; }
 
+// Opt-in, read-only SQL integration. Exercise the same asynchronous actions as the user.
+bool checkKisRemoteSwitch(const QString& sample)
+{
+    KisProRestoreWidget widget;
+    auto* target = widget.findChild<QComboBox*>("kisProTargetServer");
+    auto* table = widget.findChild<QTableWidget*>("kisProBackupSets");
+    auto* restore = widget.findChild<QPushButton*>("kisProRestore");
+    auto* log = widget.findChild<QPlainTextEdit*>("kisProRestoreLog");
+    widget.findChild<QLineEdit*>("kisProStaging")->setText("D:/Backup");
+    widget.findChild<QLineEdit*>("kisProSource")->setText(sample);
+    const auto run = [&](const std::function<void()>& action) {
+        QEventLoop loop;
+        bool success = false;
+        QObject::connect(&widget, &KisProRestoreWidget::operationFinished, &loop, [&](bool ok) {
+            success = ok;
+            loop.quit();
+        });
+        QTimer::singleShot(900000, &loop, &QEventLoop::quit);
+        action();
+        loop.exec();
+        if (!success) qWarning().noquote() << log->toPlainText();
+        return success;
+    };
+    if (!run([&] { widget.findChild<QPushButton*>("kisProAnalyze")->click(); })) return false;
+    const int local = target->currentIndex();
+    const int remote = target->findData(SqlServer211::endpoint());
+    checkRestore(local != remote && remote >= 0 && table->rowCount() > 0, "local KIS analysis before switch");
+    table->item(0, 3)->setText("KIS_SWITCH_TEST");
+    table->item(0, 0)->setCheckState(Qt::Unchecked);
+    checkRestore(widget.findChild<QCheckBox*>("kisProRemoteAgent")->isChecked(), "211 agent is preferred by default");
+    const auto switchTo = [&](int index) { return run([&] { target->setCurrentIndex(index); }); };
+    QElapsedTimer timer;
+    timer.start();
+    if (!switchTo(remote) || !restore->isEnabled()) return false;
+    const auto elapsed = timer.elapsed();
+    const auto& analysis = widget.m_analysis;
+    if (analysis.targetServer != SqlServer211::endpoint() || !analysis.stagingFile) return false;
+    const bool usedAgent = !QDir::fromNativeSeparators(analysis.preparedPath).startsWith("//")
+        && QDir::fromNativeSeparators(analysis.preparedClientPath).startsWith("//");
+    if (qEnvironmentVariableIsSet("KIS_REQUIRE_211_AGENT") && !usedAgent) return false;
+    if (usedAgent) {
+        const auto packed = QFileInfo(QDir(*analysis.stagingFile).filePath("payload.gz")).size();
+        qInfo() << "211 agent verified and unpacked bytes:" << packed << "original:" << QFileInfo(sample).size()
+                << "retarget elapsed ms:" << elapsed;
+    }
+    const QString connectionName = "kis-retarget-verify";
+    bool verified = false;
+    {
+        auto db = QSqlDatabase::addDatabase("QODBC", connectionName);
+        db.setDatabaseName(T3BackupRestorer::connectionString(widget.connectionOptions()));
+        if (db.open()) {
+            QSqlQuery query(db);
+            query.setForwardOnly(true);
+            verified = query.exec(QStringLiteral("RESTORE VERIFYONLY FROM DISK=%1 WITH FILE=%2")
+                .arg(T3BackupRestorer::quoteLiteral(QDir::toNativeSeparators(analysis.preparedPath)))
+                .arg(analysis.sets.first().position));
+            while (verified && query.nextResult()) {}
+            verified = verified && !query.lastError().isValid();
+            if (!verified) qWarning() << query.lastError().text();
+        }
+    }
+    QSqlDatabase::removeDatabase(connectionName);
+    if (!verified || !switchTo(local) || !restore->isEnabled()) return false;
+    checkRestore(table->item(0, 3)->text() == "KIS_SWITCH_TEST" && table->item(0, 0)->checkState() == Qt::Unchecked,
+        "retarget preserves target name and selections");
+    qInfo() << "PASS: KIS local staging -> 211 VERIFYONLY -> local, without restoring a database";
+    return true;
+}
+
 void runRestoreCompatibilityTests()
 {
+    const QString kisSample = qEnvironmentVariable("KIS_RETARGET_211_SAMPLE");
+    if (!kisSample.isEmpty()) checkRestore(checkKisRemoteSwitch(kisSample), "KIS sample retarget and SQL verification");
     const auto old=backupSet(8,0,539), r2=backupSet(10,50,661), recent=backupSet(16,0,957);
     const auto modern=serverInfo("16.0.1000.1",957), legacy=serverInfo("10.50.4000.0",661);
     checkRestore(!SqlBackupCompatibility::error({old},modern).isEmpty(), "SQL 2000 is rejected on SQL 2022");
@@ -42,14 +120,15 @@ void runRestoreCompatibilityTests()
         "only local and 211 candidates, deduplicated, current first then local");
     QMap<QString,T3ServerInfo> servers{{".",modern},{named,legacy},{remote,legacy}};
     QMap<QString,QString> paths{{".","D:/first"},{named,"E:/custom"},{remote,"//192.168.1.211/hzw/custom"}};
-    QStringList probes, reads;
+    QStringList probes, reads, agentReads;
     bool cancel=false, unreadableHeader=false, packageError=false;
     T3BackupSet source=old;
     auto probe=[&](const T3SqlConnection& options,T3ServerInfo* info,QString*) {
         probes.append(options.server); *info=servers.value(options.server); return true;
     };
     auto reader=[&](const T3SqlConnection& options,const QString&,const QString& staging,
-        const T3BackupRestorer::Cancel&,const T3BackupRestorer::Progress&,bool) {
+        const T3BackupRestorer::Cancel&,const T3BackupRestorer::Progress&,bool useAgent) {
+        if (useAgent) agentReads.append(options.server);
         reads.append(options.server);
         checkRestore(staging==paths.value(options.server), "candidate receives its own saved staging path");
         T3BackupAnalysis result; result.server=servers.value(options.server);
@@ -70,7 +149,9 @@ void runRestoreCompatibilityTests()
     servers["."]=legacy; result=run();
     checkRestore(result.success && result.targetServer=="." && probes.size()==1, "keep compatible current target");
     servers["."]=modern;servers[named]=modern;result=run();
-    checkRestore(result.success && result.targetServer==remote, "211 can be final compatible destination, never an intermediate");
+    checkRestore(result.success && result.targetServer==remote && agentReads.isEmpty(), "211 respects opting out of the agent");
+    result=SqlRestoreRouting::read<T3BackupAnalysis>(candidates,"fixture",paths,true,reader,{}, {},probe);
+    checkRestore(result.success && agentReads == QStringList{remote}, "automatic matching uses the agent only on a 211 candidate");
     servers[remote]=modern;result=run();
     checkRestore(!result.success && result.targetServer.isEmpty() && reads.size()==1, "no compatible target stops; skips rereading known incompatible instances");
     servers["."]=legacy;source=recent;unreadableHeader=true;result=run();
@@ -148,26 +229,60 @@ void runRestoreCompatibilityTests()
         ++fileChecks;checkRestore(path==prepared.preparedPath,"retarget reuses existing file");return true;
     };
     const int readCount=reads.size();
-    auto switched=SqlRestoreRouting::validateTarget(prepared,next,{},probe,exists);
+    auto switched=SqlRestoreRouting::validateTarget(prepared,next,SqlServer211::sharedRoot(),false,{},{},probe,exists);
     checkRestore(switched.success && switched.targetServer==named && switched.stagingFile==prepared.stagingFile
         && switched.preparedServer=="." && reads.size()==readCount && fileChecks==1,"retarget reuses metadata and ownership without invoking package reader");
     servers[named]=modern;
-    switched=SqlRestoreRouting::validateTarget(switched,next,{},probe,exists);
+    switched=SqlRestoreRouting::validateTarget(switched,next,{},false,{},{},probe,exists);
     checkRestore(!switched.success && switched.sets.size()==1 && switched.stagingFile==prepared.stagingFile && fileChecks==1,
         "incompatible target preserves backup for another selection and skips file check");
     servers[named]=legacy;
-    switched=SqlRestoreRouting::validateTarget(switched,next,{},probe,exists);
+    switched=SqlRestoreRouting::validateTarget(switched,next,{},false,{},{},probe,exists);
     checkRestore(switched.success,"switching back restores readiness without rereading");
-    switched=SqlRestoreRouting::validateTarget(switched,next,[]{return true;},probe,exists);
+    switched=SqlRestoreRouting::validateTarget(switched,next,{},false,[]{return true;},{},probe,exists);
     checkRestore(!switched.success && switched.stagingFile==prepared.stagingFile,"cancelling target validation retains prepared backup");
     next.server=remote;
-    switched=SqlRestoreRouting::validateTarget(prepared,next,{},probe,exists);
-    checkRestore(!switched.success && fileChecks==2,"cross-host local path cannot refer to a different file on 211");
+    checkRestore(SqlServer211::stagingDirectory(remote, "D:/Backup") == SqlServer211::sharedRoot()
+        && SqlServer211::stagingDirectory(remote, {}) == SqlServer211::sharedRoot()
+        && SqlServer211::stagingDirectory(remote, "//custom/share") == "//custom/share"
+        && SqlServer211::stagingDirectory(named, "D:/Backup") == "D:/Backup", "211 uses its share for local preferences and respects explicit UNC");
+    const QString newPath = SqlServer211::sharedRoot() + "/unique.tmp";
+    int copies = 0;
+    const auto copy = [&](const T3SqlConnection& target, const QString& input, const QString& dir, bool,
+        const T3BackupRestorer::Cancel&, const T3BackupRestorer::Progress&) {
+        ++copies;
+        checkRestore(target.server == remote && input == prepared.preparedPath && dir == SqlServer211::sharedRoot(),
+            "copy the prepared local file to the target share");
+        RemoteTransferredFile transfer;
+        transfer.serverPath = transfer.sharedPath = newPath;
+        transfer.job = std::make_shared<QString>(newPath);
+        return transfer;
+    };
+    const auto visible = [&](const T3SqlConnection&, const QString& path, QString*) {
+        checkRestore(path == newPath, "211 never probes the source machine's drive letter");
+        return true;
+    };
+    switched=SqlRestoreRouting::validateTarget(prepared,next,"D:/Backup",false,{},{},probe,visible,copy);
+    checkRestore(switched.success && switched.preparedPath == newPath && switched.preparedServer == remote
+        && switched.stagingFile != prepared.stagingFile && copies == 1, "restore uses the checked remote copy and owns its lease");
+    auto inaccessible = [](const T3SqlConnection&,const QString&,QString* error){*error="access denied";return false;};
+    switched=SqlRestoreRouting::validateTarget(prepared,next,{},false,{},{},probe,inaccessible,copy);
+    checkRestore(!switched.success && switched.error == "access denied" && switched.stagingFile == prepared.stagingFile
+        && switched.preparedPath == prepared.preparedPath, "copy invisible to SQL is released; original survives retry");
+    servers[remote]=modern;
+    switched=SqlRestoreRouting::validateTarget(prepared,next,{},false,{},{},probe,visible,copy);
+    checkRestore(!switched.success && copies==2, "incompatible target rejected before copying");
+    servers[remote]=legacy;
     prepared.preparedPath="//192.168.1.211/hzw/existing.bak";
-    switched=SqlRestoreRouting::validateTarget(prepared,next,{},probe,exists);
+    switched=SqlRestoreRouting::validateTarget(prepared,next,SqlServer211::sharedRoot(),false,{},{},probe,exists);
     checkRestore(switched.success && fileChecks==3,"shared UNC file supports local to 211 switch without package reread");
-    switched=SqlRestoreRouting::validateTarget(prepared,next,{},probe,[](const T3SqlConnection&,const QString&,QString* error){*error="access denied";return false;});
-    checkRestore(!switched.success && switched.error=="access denied" && switched.stagingFile==prepared.stagingFile,"inaccessible staging blocks restore but preserves backup");
+    switched=SqlRestoreRouting::validateTarget(prepared,next,SqlServer211::sharedRoot(),false,{},{},probe,inaccessible,copy);
+    checkRestore(!switched.success && switched.error=="access denied" && copies==2,"inaccessible same share reports SQL access error");
+    prepared.preparedPath="C:/server-only/content.bin"; prepared.preparedServer=remote;
+    prepared.preparedClientPath=newPath; next.server=named;
+    switched=SqlRestoreRouting::validateTarget(prepared,next,"D:/Backup",false,{},{},probe,visible,copy);
+    checkRestore(switched.success && switched.preparedPath==newPath && switched.stagingFile==prepared.stagingFile
+        && copies==2, "agent result uses its client-visible alias when switching to local SQL");
 
     QTemporaryDir temporary;
     checkRestore(temporary.isValid(),"temporary directory");

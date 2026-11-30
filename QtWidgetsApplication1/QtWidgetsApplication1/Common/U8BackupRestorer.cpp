@@ -1,5 +1,6 @@
 ﻿#include "SqlBackupCompatibility.h"
 #include "U8BackupRestorer.h"
+#include "SqlServer211.h"
 #include "RemoteFileTransfer.h"
 #include <QDate>
 #include <QDir>
@@ -132,7 +133,7 @@ T3BackupAnalysis U8BackupRestorer::analyze(const T3SqlConnection& options, const
     if (u8Cancelled(cancel)) { result.error = QString::fromUtf8(u8"已取消读取。"); return result; }
     if (!testConnection(options, &result.server, &result.error)) return result;
     const bool local = T3BackupRestorer::isLocalServer(options.server);
-    QString staging = stagingDirectory.trimmed();
+    QString staging = SqlServer211::stagingDirectory(options.server, stagingDirectory);
     if (local && staging.isEmpty()) staging = defaultLocalStagingDirectory();
     if (local && !QDir().mkpath(staging)) {
         result.error = QString::fromUtf8(u8"无法创建备份暂存目录：%1。请检查目录权限或选择其他目录。")
@@ -141,7 +142,9 @@ T3BackupAnalysis U8BackupRestorer::analyze(const T3SqlConnection& options, const
     if (!local && !QDir::fromNativeSeparators(staging).startsWith("//")) {
         result.error = QString::fromUtf8(u8"远程恢复需要 SQL Server 可读取的 UNC 共享暂存目录。"); return result;
     }
-    if (gzip && (local || !useRemoteAgent)) {
+    if (!T3BackupRestorer::connectConfiguredShare(options, staging, &result.error)) return result;
+    const bool agent = !local && useRemoteAgent && RemoteFileTransfer::hasLiveAgent(staging, cancel, progress);
+    if (gzip && !agent) {
         u8Report(progress, QString::fromUtf8(u8"正在解包 U8 GZIP 备份并校验完整性..."));
         result.preparedPath = T3BackupRestorer::prepareFile(resolved, staging, &result.error, cancel);
         if (result.preparedPath.isEmpty()) return result;
@@ -149,13 +152,14 @@ T3BackupAnalysis U8BackupRestorer::analyze(const T3SqlConnection& options, const
             [](QString* path) { QFile::remove(*path); delete path; });
     } else {
         // Native SQL compression needs no extraction; the remote agent can unpack GZIP.
-        const auto transfer = !local && useRemoteAgent
+        const auto transfer = agent
             ? RemoteFileTransfer::upload(resolved, staging, gzip ? RemoteFileTransfer::InputEncoding::Gzip
                 : RemoteFileTransfer::InputEncoding::RawFile, cancel, progress)
             : RemoteFileTransfer::stageCopy(resolved, staging, cancel, progress);
         result.error = transfer.error;
         if (!result.error.isEmpty()) return result;
         result.preparedPath = transfer.serverPath; result.stagingFile = transfer.job;
+        result.preparedClientPath = transfer.sharedPath;
     }
     U8SqlSession session;
     if (!session.open(options, &result.error)) return result;

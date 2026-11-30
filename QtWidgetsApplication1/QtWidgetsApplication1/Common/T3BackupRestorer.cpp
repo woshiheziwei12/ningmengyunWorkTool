@@ -1,4 +1,5 @@
 #include "SqlServerCredentials.h"
+#include "SqlServer211.h"
 #include "T3BackupRestorer.h"
 #include "LocalSqlInstances.h"
 #include "SqlBackupCompatibility.h"
@@ -39,11 +40,11 @@ static bool t3ConnectConfiguredShare(const T3SqlConnection& options,const QStrin
 {
     // Never disconnect another task's SMB session or send credentials to a custom host/share.
     const QString path=QDir::fromNativeSeparators(directory);
-    const QString root=QStringLiteral("//192.168.1.211/hzw");
+    const QString root=SqlServer211::sharedRoot();
     if(options.server!=QStringLiteral("192.168.1.211")
         || (path.compare(root,Qt::CaseInsensitive)!=0 && !path.startsWith(root+'/',Qt::CaseInsensitive)))return true;
     if(QDir(directory).exists())return true;
-    QString remote=QStringLiteral("\\\\192.168.1.211\\hzw");
+    QString remote=QDir::toNativeSeparators(root);
     NETRESOURCEW resource={};resource.dwType=RESOURCETYPE_DISK;
     resource.lpRemoteName=reinterpret_cast<LPWSTR>(remote.data());
     const auto credentials = SqlServerCredentials::share211();
@@ -304,14 +305,14 @@ T3BackupAnalysis T3BackupRestorer::analyze(const T3SqlConnection& options,const 
     T3BackupAnalysis result;T3SqlSession session;
     if(!session.open(options,&result.error))return result;
     if(!t3ServerInfo(session.db,options,&result.server,&result.error))return result;
-    QString staging=stagingDirectory.trimmed();
+    QString staging=SqlServer211::stagingDirectory(options.server, stagingDirectory);
     if(isLocalServer(options.server))
     { if(staging.isEmpty())staging=result.server.backupDirectory; }
     else if(!QDir::fromNativeSeparators(staging).startsWith(QStringLiteral("//")))
     {result.error=QString::fromUtf8(u8"远程恢复请填写 UNC 备份暂存目录（例如 \\\\服务器\\共享目录），该目录需允许当前 Windows 用户写入、SQL Server 服务账号读取。");return result;}
     if(!t3ConnectConfiguredShare(options,staging,&result.error))return result;
     t3Report(progress,QString::fromUtf8(u8"正在准备 SQL Server 可读取的备份文件..."));
-    if(useRemoteAgent)
+    if(useRemoteAgent && RemoteFileTransfer::hasLiveAgent(staging,cancel,progress))
     {
         const QString resolved=resolveSource(source,&result.error);if(resolved.isEmpty())return result;
         QFile input(resolved);if(!input.open(QIODevice::ReadOnly)){result.error=input.errorString();return result;}
@@ -322,6 +323,7 @@ T3BackupAnalysis T3BackupRestorer::analyze(const T3SqlConnection& options,const 
             magic=="TAPE"?RemoteFileTransfer::InputEncoding::RawFile:RemoteFileTransfer::InputEncoding::Gzip,cancel,progress);
         result.error=transferred.error;if(!result.error.isEmpty())return result;
         result.preparedPath=transferred.serverPath;result.stagingFile=transferred.job;
+        result.preparedClientPath=transferred.sharedPath;
     }
     else
     {

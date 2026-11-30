@@ -34,6 +34,7 @@ protected:
     void showEvent(QShowEvent* event) override;
 private:
     friend void runSqlInstanceTests();
+    friend bool checkKisRemoteSwitch(const QString& sample);
     T3SqlConnection connectionOptions() const;
     void refreshSharedInput();
     void invalidateAnalysis();

@@ -74,7 +74,7 @@ void runSqlInstanceTests()
         const int remote = target->findData(SqlTargetSelector::remoteServer());
         target->setCurrentIndex(remote);
         checkInstance(!options().windowsAuthentication && options().server == SqlTargetSelector::remoteServer()
-            && options().user == "sa" && agent->isEnabled() && !staging->text().isEmpty(), "211 retains auth, staging and transfer behavior at dynamic index");
+            && options().user == "sa" && agent->isEnabled() && agent->isChecked() && !staging->text().isEmpty(), "211 retains auth, staging and transfer behavior at dynamic index");
         analysis.success = true; table->setRowCount(1); restore->setEnabled(true);
         data->setText("old-instance-data"); log->setText("old-instance-log");
         target->setCurrentIndex(index);

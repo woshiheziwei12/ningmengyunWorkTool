@@ -16,7 +16,7 @@ namespace RemoteFileTransfer
     using Cancel = std::function<bool()>;
     using Progress = std::function<void(const QString&)>;
     enum class InputEncoding { RawFile, Gzip };
-    bool hasLiveAgent(const QString& sharedRoot, const Cancel& cancel = {});
+    bool hasLiveAgent(const QString& sharedRoot, const Cancel& cancel = {}, const Progress& progress = {});
     // Copy to a new unique file and verify SHA-256 by reading the destination back.
     // No agent is required for this local/SMB path; the returned lease owns only that file.
     RemoteTransferredFile stageCopy(const QString& source, const QString& destinationDirectory,

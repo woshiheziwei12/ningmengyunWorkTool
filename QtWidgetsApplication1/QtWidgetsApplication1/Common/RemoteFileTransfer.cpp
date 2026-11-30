@@ -18,6 +18,17 @@
 #include <QUuid>
 #include <windows.h>
 
+static void reportPercent(const RemoteFileTransfer::Progress& progress, const QString& format,
+    qint64 bytes, qint64 total, int& previous)
+{
+    if (!progress || total <= 0) return;
+    const int percent = int(100.0 * bytes / total);
+    if (previous < 0 || percent / 10 != previous / 10) {
+        progress(format.arg(percent));
+        previous = percent;
+    }
+}
+
 RemoteTransferredFile RemoteFileTransfer::stageCopy(const QString& source, const QString& directory,
     const Cancel& cancel, const Progress& progress)
 {
@@ -35,18 +46,19 @@ RemoteTransferredFile RemoteFileTransfer::stageCopy(const QString& source, const
         if(bytes.isEmpty() || output.write(bytes)!=bytes.size())
         {result.error=QString::fromUtf8(u8"读取或写入中转文件失败。");return result;}
         sourceHash.addData(bytes);copied+=bytes.size();
-        const int percent=expected>0?int(copied*100/expected):100;
-        if(progress&&(lastPercent<0||percent/10!=lastPercent/10)){progress(QString::fromUtf8(u8"传输中转文件：%1%").arg(percent));lastPercent=percent;}
+        reportPercent(progress, QString::fromUtf8(u8"传输中转文件：%1%"), copied, expected, lastPercent);
     }
     if(input.error()!=QFile::NoError || copied!=expected || !output.flush() || !output.seek(0))
     {result.error=QString::fromUtf8(u8"中转文件未完整写入。");return result;}
     if(progress)progress(QString::fromUtf8(u8"核对中转文件 SHA-256..."));
+    lastPercent = -1;
     while(!output.atEnd())
     {
         if(cancel&&cancel()){result.error=QString::fromUtf8(u8"已取消文件校验。");return result;}
         const auto bytes=output.read(1024*1024);
         if(bytes.isEmpty()){result.error=QString::fromUtf8(u8"读取中转文件校验失败。");return result;}
         targetHash.addData(bytes);
+        reportPercent(progress, QString::fromUtf8(u8"回读校验 SHA-256：%1%"), output.pos(), expected, lastPercent);
     }
     if(output.error()!=QFile::NoError || sourceHash.result()!=targetHash.result())
     {result.error=QString::fromUtf8(u8"中转文件 SHA-256 不一致。");return result;}
@@ -197,9 +209,11 @@ bool inflateFile(const QString& source, const QString& destination,
 }
 }
 
-bool RemoteFileTransfer::hasLiveAgent(const QString& sharedRoot,const Cancel& cancel)
+bool RemoteFileTransfer::hasLiveAgent(const QString& sharedRoot,const Cancel& cancel,const Progress& progress)
 {
-    return validAgent(liveAgent(at(sharedRoot,queueName),cancel));
+    const bool live = validAgent(liveAgent(at(sharedRoot,queueName),cancel));
+    if (!live && !stopped(cancel)) report(progress, QString::fromUtf8(u8"远端传输助手没有活动心跳，改用共享目录直接传输。"));
+    return live;
 }
 void RemoteFileTransfer::release(const QString& job)
 {
@@ -250,18 +264,22 @@ RemoteTransferredFile RemoteFileTransfer::upload(const QString& source, const QS
     QSaveFile output(at(job,"payload.gz"));
     if(!output.open(QIODevice::WriteOnly)){result.error=output.errorString();return result;}
     QCryptographicHash hash(QCryptographicHash::Sha256);qint64 size=0;
+    const qint64 packedSize = input.size();
+    int lastPercent = -1;
     while(!input.atEnd()) {
         if(stopped(cancel)){result.error=QString::fromUtf8(u8"已取消。");return result;}
         const auto block=input.read(1024*1024);
         if(block.isEmpty() || output.write(block)!=block.size()){result.error=QString::fromUtf8(u8"上传压缩包失败。");return result;}
         hash.addData(block);size+=block.size();
+        reportPercent(progress, QString::fromUtf8(u8"上传压缩包：%1%"), size, packedSize, lastPercent);
     }
+    if(input.error()!=QFile::NoError || size!=packedSize){result.error=QString::fromUtf8(u8"压缩包未完整读取。");return result;}
     if(!output.commit()){result.error=output.errorString();return result;}
     if(!writeJson(at(job,"request.json"),{{"protocol",1},{"agentId",agent.value("id")},{"id",id},
         {"bytes",double(size)},{"sha256",QString::fromLatin1(hash.result().toHex())}})) {
         result.error=QString::fromUtf8(u8"无法提交远端解包任务。");return result;
     }
-    report(progress,QString::fromUtf8(u8"压缩包上传完成，等待服务器本地解包..."));
+    report(progress,QString::fromUtf8(u8"压缩包上传完成，等待服务器本地校验 SHA-256 并解压..."));
     QElapsedTimer timeout,lastBeat;timeout.start();lastBeat.start();
     QJsonValue lastUpdated=agent.value("updated");
     while(timeout.elapsed()<15*60*1000) {
@@ -271,7 +289,7 @@ RemoteTransferredFile RemoteFileTransfer::upload(const QString& source, const QS
             if(!QFileInfo(at(job,"content.bin")).isFile()){result.error=QString::fromUtf8(u8"助手未生成备份文件。");return result;}
             result.serverPath=QDir::toNativeSeparators(at(at(at(localRoot,queueName),"jobs"),id)+"/content.bin");
             result.sharedPath=at(job,"content.bin");
-            report(progress,QString::fromUtf8(u8"远端解包完成：%1").arg(result.serverPath));return result;
+            report(progress,QString::fromUtf8(u8"服务器已通过 SHA-256 校验并完成解压：%1").arg(result.serverPath));return result;
         }
         if(status.value("state").toString()=="error") {result.error=status.value("error").toString();return result;}
         const auto latest=readJson(at(queue,"agent.json"));

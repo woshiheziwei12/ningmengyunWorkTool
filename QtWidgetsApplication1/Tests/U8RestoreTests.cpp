@@ -93,7 +93,7 @@ private slots:
         auto* restore = widget.findChild<QPushButton*>("u8Restore");
         QVERIFY(target && target->count() == LocalSqlInstances::discover().size()+1 && !target->isEditable());
         QVERIFY(edit && restore && !restore->isEnabled());
-        QVERIFY(!widget.findChild<QCheckBox*>("u8RemoteAgent")->isChecked());
+        QVERIFY(widget.findChild<QCheckBox*>("u8RemoteAgent")->isChecked());
         QMimeData mime; mime.setUrls({QUrl::fromLocalFile(manifest)});
         QDragEnterEvent enter(QPoint(2, 2), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(&widget, &enter); QVERIFY(enter.isAccepted());

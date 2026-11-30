@@ -39,11 +39,12 @@ struct T3BackupAnalysis
     bool success = false;
     QString error;
     QString preparedPath;
+    QString preparedClientPath; // SMB path when an agent returns a server-local preparedPath.
     std::shared_ptr<QString> stagingFile;
     T3ServerInfo server;
     QVector<T3BackupSet> sets;
     QString targetServer;
-    QString preparedServer; // Original host for a server-local preparedPath; unchanged on target switches.
+    QString preparedServer; // Host owning the current server-local preparedPath.
     QString compatibilityMessage;
 };
 struct T3RestoreSelection

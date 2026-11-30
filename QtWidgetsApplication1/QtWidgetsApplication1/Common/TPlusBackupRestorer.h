@@ -12,7 +12,6 @@ struct TPlusAccountMetadata
 struct TPlusBackupAnalysis : T3BackupAnalysis
 {
     TPlusAccountMetadata account;
-    QString sourceServer;
 };
 
 // Reconstructs the collection control database from the package manifest.

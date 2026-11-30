@@ -1,5 +1,6 @@
 ﻿#include "SqlBackupCompatibility.h"
 #include "TPlusBackupRestorer.h"
+#include "SqlServer211.h"
 #include "RemoteFileTransfer.h"
 #include <QDate>
 #include <QDir>
@@ -206,17 +207,19 @@ TPlusBackupAnalysis TPlusBackupRestorer::analyze(const T3SqlConnection& options,
         if (cancelled(cancel)) { result.error = QString::fromUtf8(u8"已取消读取。"); return; }
         if (!testConnection(options, &result.server, &result.error)) return;
         const bool local = T3BackupRestorer::isLocalServer(options.server);
-        QString staging = stagingDirectory.trimmed();
+        QString staging = SqlServer211::stagingDirectory(options.server, stagingDirectory);
         if (local && staging.isEmpty()) staging = defaultLocalStagingDirectory();
         if (local && !QDir().mkpath(staging)) { result.error = QString::fromUtf8(u8"无法创建备份暂存目录。"); return; }
         if (!local && !QDir::fromNativeSeparators(staging).startsWith("//")) {
             result.error = QString::fromUtf8(u8"远程恢复需要 SQL Server 可读取的 UNC 共享暂存目录。"); return;
         }
-        const auto transfer = !local && useRemoteAgent
+        if (!T3BackupRestorer::connectConfiguredShare(options, staging, &result.error)) return;
+        const auto transfer = !local && useRemoteAgent && RemoteFileTransfer::hasLiveAgent(staging, cancel, progress)
             ? RemoteFileTransfer::upload(backup.fileName(), staging, RemoteFileTransfer::InputEncoding::RawFile, cancel, progress)
             : RemoteFileTransfer::stageCopy(backup.fileName(), staging, cancel, progress);
         result.error = transfer.error; if (!result.error.isEmpty()) return;
         result.preparedPath = transfer.serverPath; result.stagingFile = transfer.job;
+        result.preparedClientPath = transfer.sharedPath;
         Session session; if (!session.open(options, &result.error)) return;
         result.sets = readSets(session.db, result.preparedPath, &result.error);
         if (!result.error.isEmpty()) return;
@@ -226,7 +229,7 @@ TPlusBackupAnalysis TPlusBackupRestorer::analyze(const T3SqlConnection& options,
         result.error = SqlBackupCompatibility::error(result.sets, result.server);
         if (!result.error.isEmpty()) return;
         if (cancelled(cancel)) { result.error = QString::fromUtf8(u8"已取消读取。"); return; }
-        result.sourceServer = options.server;
+        result.targetServer = options.server;
         report(progress, QString::fromUtf8(u8"账套：%1；启用：%2-%3；T+ 版本：%4。恢复时将重建 UFTSystem 采集控制库登记。")
             .arg(result.account.accountName).arg(result.account.year).arg(result.account.month).arg(result.account.version));
         result.success = true;
@@ -275,7 +278,7 @@ T3RestoreResult TPlusBackupRestorer::restore(const T3SqlConnection& options, con
     const auto perform = [&]() {
         result.error = validateSelections(selections); if (!result.error.isEmpty()) return;
         if (!analysis.success || analysis.preparedPath.isEmpty() || !validMetadata(analysis.account)
-            || options.server != analysis.sourceServer || dataDirectory.trimmed().isEmpty() || logDirectory.trimmed().isEmpty()) {
+            || options.server != analysis.targetServer || dataDirectory.trimmed().isEmpty() || logDirectory.trimmed().isEmpty()) {
             result.error = QString::fromUtf8(u8"请先在当前实例读取备份，并填写服务器数据和日志目录。"); return;
         }
         if (controlDatabase != "UFTSystem" && !QRegularExpression("^TPlusTestControl_[a-f0-9]{32}$").match(controlDatabase).hasMatch()) {

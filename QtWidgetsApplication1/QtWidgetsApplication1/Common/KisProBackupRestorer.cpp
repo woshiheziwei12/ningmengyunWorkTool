@@ -1,5 +1,6 @@
 ﻿#include "SqlBackupCompatibility.h"
 #include "KisProBackupRestorer.h"
+#include "SqlServer211.h"
 #include "RemoteFileTransfer.h"
 #include <QDir>
 #include <QFile>
@@ -110,7 +111,7 @@ T3BackupAnalysis KisProBackupRestorer::analyze(const T3SqlConnection& options, c
     if (kisCancelled(cancel)) { result.error = QString::fromUtf8(u8"已取消读取。"); return result; }
     if (!testConnection(options, &result.server, &result.error)) return result;
     const bool local = T3BackupRestorer::isLocalServer(options.server);
-    QString staging = stagingDirectory.trimmed();
+    QString staging = SqlServer211::stagingDirectory(options.server, stagingDirectory);
     if (local && staging.isEmpty()) staging = defaultLocalStagingDirectory();
     if (local && !QDir().mkpath(staging)) {
         result.error = QString::fromUtf8(u8"无法创建备份暂存目录：%1。请检查目录权限或选择其他目录。")
@@ -120,12 +121,13 @@ T3BackupAnalysis KisProBackupRestorer::analyze(const T3SqlConnection& options, c
         result.error = QString::fromUtf8(u8"远程恢复需要 SQL Server 可读取的 UNC 共享暂存目录。"); return result;
     }
     if (!T3BackupRestorer::connectConfiguredShare(options, staging, &result.error)) return result;
-    const auto transfer = !local && useRemoteAgent
+    const auto transfer = !local && useRemoteAgent && RemoteFileTransfer::hasLiveAgent(staging, cancel, progress)
         ? RemoteFileTransfer::upload(resolved, staging, RemoteFileTransfer::InputEncoding::RawFile, cancel, progress)
         : RemoteFileTransfer::stageCopy(resolved, staging, cancel, progress);
     result.error = transfer.error;
     if (!result.error.isEmpty()) return result;
     result.preparedPath = transfer.serverPath; result.stagingFile = transfer.job;
+    result.preparedClientPath = transfer.sharedPath;
     KisProSqlSession session;
     if (!session.open(options, &result.error)) return result;
     result.sets = kisReadSets(session.db, result.preparedPath, &result.error);

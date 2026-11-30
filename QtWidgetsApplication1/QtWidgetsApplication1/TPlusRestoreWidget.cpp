@@ -59,13 +59,13 @@ TPlusRestoreWidget::TPlusRestoreWidget(QWidget* parent):QWidget(parent)
 
     auto* sourceRow=new QHBoxLayout();m_source=tplusEdit(this,"tplusSource",QString::fromUtf8(u8"选择或拖入备份包"));m_sourceButton=new QPushButton(QString::fromUtf8(u8"选择备份"),this);
     sourceRow->addWidget(new QLabel(QString::fromUtf8(u8"备份包"),this));sourceRow->addWidget(m_source,1);sourceRow->addWidget(m_sourceButton);layout->addLayout(sourceRow);
-    auto* stagingRow=new QHBoxLayout();m_staging=tplusEdit(this,"tplusStaging",QString::fromUtf8(u8"本机留空使用 D:\\Backup；远程填写 \\\\服务器\\共享目录"));m_stageButton=new QPushButton(QString::fromUtf8(u8"选择暂存目录"),this);
+    auto* stagingRow=new QHBoxLayout();m_staging=tplusEdit(this,"tplusStaging",QString::fromUtf8(u8"本机留空使用 D:\\Backup；211 自动使用共享目录"));m_stageButton=new QPushButton(QString::fromUtf8(u8"选择暂存目录"),this);
     m_staging->setText(QDir::toNativeSeparators(TPlusBackupRestorer::defaultLocalStagingDirectory()));
     stagingRow->addWidget(new QLabel(QString::fromUtf8(u8"备份暂存"),this));stagingRow->addWidget(m_staging,1);stagingRow->addWidget(m_stageButton);layout->addLayout(stagingRow);
-    auto* stagingHint=new QLabel(QString::fromUtf8(u8"所有实例共用此暂存目录；修改用于下次读取。暂存目录需允许当前 Windows 用户写入、SQL Server 服务账号读取。远程服务器请使用双方可访问的 UNC 共享目录；SQL 登录密码不用于访问共享文件夹。"),this);
+    auto* stagingHint=new QLabel(QString::fromUtf8(u8"恢复到 211 时自动使用 \\\\192.168.1.211\\hzw，也可填写其他可写且 SQL Server 可读的 UNC 目录。切换实例时按需复制已暂存的备份。"),this);
     stagingHint->setWordWrap(true);layout->addWidget(stagingHint);
-    m_remoteAgent=new QCheckBox(QString::fromUtf8(u8"使用远端传输助手（原生压缩备份通常无需再次压缩）"),this);
-    m_remoteAgent->setObjectName("tplusRemoteAgent");m_remoteAgent->setChecked(false);layout->addWidget(m_remoteAgent);
+    m_remoteAgent=new QCheckBox(QString::fromUtf8(u8"优先使用 211 助手（本机压缩上传，211 校验并解压）"),this);
+    m_remoteAgent->setObjectName("tplusRemoteAgent");m_remoteAgent->setChecked(true);layout->addWidget(m_remoteAgent);
     m_analyzeButton=new QPushButton(QString::fromUtf8(u8"1. 读取 T+ 数据库清单"),this);m_analyzeButton->setObjectName("tplusAnalyze");m_analyzeButton->setProperty("flatGreen",true);layout->addWidget(m_analyzeButton);
     layout->addWidget(m_compatibility);layout->addWidget(connectionBox);
     m_table=new QTableWidget(0,4,this);m_table->setObjectName("tplusBackupSets");m_table->setHorizontalHeaderLabels({QString::fromUtf8(u8"恢复"),QString::fromUtf8(u8"原数据库 / 类型"),QString::fromUtf8(u8"备份时间"),QString::fromUtf8(u8"目标数据库名（可修改）")});
@@ -152,13 +152,16 @@ void TPlusRestoreWidget::testConnection()
     if(m_worker)return;
     const auto options=connectionOptions();const auto original=static_cast<const T3BackupAnalysis&>(m_analysis);
     const bool reuse=!original.preparedPath.isEmpty()&&!original.sets.isEmpty();
+    const QString staging=m_staging->text().trimmed();
+    const bool useAgent=SqlTargetSelector::isRemote(m_target) && m_remoteAgent->isChecked();
     const auto result=std::make_shared<T3BackupAnalysis>();
     m_stop=std::make_shared<std::atomic_bool>(false);const auto stop=m_stop;
     if(reuse)m_analysis.success=false;
     setBusy(true);m_log->appendPlainText(reuse?QString::fromUtf8(u8"正在校验目标实例，保留备份清单，不重新读取备份包..."):QString::fromUtf8(u8"正在测试连接..."));
-    m_worker=QThread::create([options,original,result,reuse,stop](){
+    m_worker=QThread::create([this,options,original,staging,useAgent,result,reuse,stop](){
         try{
-            if(reuse)*result=SqlRestoreRouting::validateTarget(original,options,[stop](){return stop->load();});
+            if(reuse)*result=SqlRestoreRouting::validateTarget(original, options, staging, useAgent, [stop](){return stop->load();},
+                [this](const QString& message){emit operationLog(message);});
             else result->success=T3BackupRestorer::testConnection(options,&result->server,&result->error);
         }
         catch(...){result->success=false;result->error=QString::fromUtf8(u8"目标实例校验发生异常，备份清单已保留。");}
@@ -168,10 +171,12 @@ void TPlusRestoreWidget::testConnection()
         m_worker=nullptr;
         if(stop->load()){result->success=false;result->error=QString::fromUtf8(u8"已取消目标校验，备份清单已保留。");}
         if(reuse){
-            m_analysis.success=result->success;m_analysis.error=result->error;
-            m_analysis.server=result->server;m_analysis.targetServer=result->targetServer;
-            m_analysis.compatibilityMessage=result->compatibilityMessage;
-            m_compatibility->setText(result->success?result->compatibilityMessage:SqlBackupCompatibility::summary(m_analysis.sets)+"\n"+result->error);
+            if (result->success) static_cast<T3BackupAnalysis&>(m_analysis) = *result;
+            else {
+                m_analysis.success=false; m_analysis.error=result->error; m_analysis.targetServer.clear();
+                m_analysis.compatibilityMessage=SqlBackupCompatibility::summary(m_analysis.sets)+"\n"+result->error;
+            }
+            m_compatibility->setText(m_analysis.compatibilityMessage);
             if(result->success){m_dataDirectory->setText(result->server.dataDirectory);m_logDirectory->setText(result->server.logDirectory);}
             else{m_dataDirectory->clear();m_logDirectory->clear();}
             SqlTargetSelector::updateVersionLabels(m_target);
@@ -186,7 +191,7 @@ void TPlusRestoreWidget::analyzeBackup()
     if(m_worker)return;invalidateAnalysis();
     QString error;const QString source=TPlusBackupRestorer::resolveSource(m_source->text().trimmed(),&error);
     if(source.isEmpty()){m_log->appendPlainText(error);return;}
-    const auto options=connectionOptions();const QString staging=m_staging->text().trimmed();const bool useAgent=SqlTargetSelector::isRemote(m_target)&&m_remoteAgent->isChecked();
+    const auto options=connectionOptions();const QString staging=m_staging->text().trimmed();const bool useAgent=m_remoteAgent->isChecked();
     QStringList locals;for(int i=0;i<m_target->count();++i)locals.append(m_target->itemData(i).toString());
     const auto candidates=SqlRestoreRouting::candidates(options,locals);
     const auto versions=SqlRestoreRouting::cachedVersions(candidates);

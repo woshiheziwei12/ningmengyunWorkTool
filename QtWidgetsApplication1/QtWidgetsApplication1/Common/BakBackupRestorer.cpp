@@ -1,6 +1,6 @@
 #include "BakBackupRestorer.h"
 #include "LocalSqlInstances.h"
-#include "RemoteFileTransfer.h"
+#include "SqlRestoreRouting.h"
 #include "SqlBackupCompatibility.h"
 #include "SqlServer211.h"
 #include <QDateTime>
@@ -175,14 +175,13 @@ RemoteTransferredFile stage(const T3SqlConnection& options, const QString& sourc
     const Cancel& cancel, const Progress& progress)
 {
     RemoteTransferredFile result;
+    directory = SqlServer211::stagingDirectory(options.server, directory);
     if (local(options.server)) {
-        if (directory.trimmed().isEmpty()) directory = "D:/Backup";
-        if (!QDir().mkpath(directory)) { result.error = QString::fromUtf8(u8"无法创建备份暂存目录。"); return result; }
+        if (directory.isEmpty()) directory = "D:/Backup";
     } else if (!unc(directory)) {
         result.error = QString::fromUtf8(u8"远程恢复需要双方可访问的 UNC 共享暂存目录。"); return result;
     }
-    if (!T3BackupRestorer::connectConfiguredShare(options, directory, &result.error)) return result;
-    return RemoteFileTransfer::stageCopy(source, directory, cancel, progress);
+    return SqlRestoreRouting::copyPreparedFile(options, source, directory, true, cancel, progress);
 }
 bool unchanged(const BakBackupEntry& entry)
 {
