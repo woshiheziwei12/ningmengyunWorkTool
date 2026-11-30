@@ -11,7 +11,7 @@
 
 ## 已核实的现有工具行为
 
-- `QtWidgetsApplication1/importpackageuploadwidget.cpp` 按登录环境提供域名：正式环境为 Pro/PT/KF，测试环境为 Dev/Dev2/Dev3/Local。
+- `QtWidgetsApplication1/importpackageuploadwidget.cpp` 按登录环境提供域名。正式环境可选 Pro、PT、KF，测试环境可选 Dev、Dev2 至 Dev7 及 Local。
 - 压缩包页面使用当前登录身份及专业版服务信息，并具备导账结果查询和历史记录逻辑。
 - 工作区功能分类、页面导航和文件拖入留存约定见 `global-rules.md`，新增功能应遵守相关规则。
 

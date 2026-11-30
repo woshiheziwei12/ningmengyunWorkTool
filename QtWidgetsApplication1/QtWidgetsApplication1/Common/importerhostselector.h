@@ -28,9 +28,12 @@ inline void populateProfessionalImporterHosts(QComboBox *combo)
         combo->addItem("Dev - https://proimportertest.ningmengyun.com", "https://proimportertest.ningmengyun.com");
         const QString test2 = environment == "Dev2" ? configured : QStringLiteral("https://proimportertest2.ningmengyun.com");
         combo->addItem(QStringLiteral("Dev2 - %1").arg(test2), test2);
-        combo->addItem("Dev3 - https://proimportertest3.ningmengyun.com", "https://proimportertest3.ningmengyun.com");
+        for (int number = 3; number <= 7; ++number) {
+            const QString host = QStringLiteral("https://proimportertest%1.ningmengyun.com").arg(number);
+            combo->addItem(QStringLiteral("Dev%1 - %2").arg(number).arg(host), host);
+        }
         // Local is an explicit destination, independent of the login environment.
         combo->addItem("Local - http://localhost:55169", "http://localhost:55169");
-        combo->setCurrentIndex(environment == "Dev" ? 0 : environment == "Dev2" ? 1 : 3);
+        combo->setCurrentIndex(environment == "Dev" ? 0 : environment == "Dev2" ? 1 : combo->count() - 1);
     }
 }

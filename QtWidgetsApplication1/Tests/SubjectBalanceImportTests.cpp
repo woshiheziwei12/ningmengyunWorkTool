@@ -740,10 +740,15 @@ private slots:
             lemoncofighelper::SetHttpEnvironment(environment);
             QComboBox hosts;
             populateProfessionalImporterHosts(&hosts);
-            QCOMPARE(hosts.count(), 4);
-            QCOMPARE(hosts.itemData(3).toString(), QString("http://localhost:55169"));
-            QCOMPARE(hosts.itemText(3), QString("Local - http://localhost:55169"));
-            QCOMPARE(hosts.currentIndex(), environment == "Dev" ? 0 : environment == "Dev2" ? 1 : 3);
+            QCOMPARE(hosts.count(), 8);
+            for (int number = 3; number <= 7; ++number) {
+                const QString host = QString("https://proimportertest%1.ningmengyun.com").arg(number);
+                QCOMPARE(hosts.itemData(number - 1).toString(), host);
+                QCOMPARE(hosts.itemText(number - 1), QString("Dev%1 - %2").arg(number).arg(host));
+            }
+            QCOMPARE(hosts.itemData(7).toString(), QString("http://localhost:55169"));
+            QCOMPARE(hosts.itemText(7), QString("Local - http://localhost:55169"));
+            QCOMPARE(hosts.currentIndex(), environment == "Dev" ? 0 : environment == "Dev2" ? 1 : 7);
             QCOMPARE(lemoncofighelper::CurrentHttpEnvironment(), environment);
         }
         lemoncofighelper::SetHttpEnvironment("Local");
