@@ -113,6 +113,9 @@
     <ClCompile Include="toolcommands.cpp" />
     <ClCompile Include="..\QtWidgetsApplication1\Common\LocalToolEndpoint.cpp" />
     <ClCompile Include="..\QtWidgetsApplication1\Common\WecomBrowser.cpp" />
+    <ClCompile Include="..\QtWidgetsApplication1\Common\WecomDataOperation.cpp" />
+    <ClInclude Include="..\QtWidgetsApplication1\Common\WecomDataOperation.h" />
+    <QtRcc Include="..\QtWidgetsApplication1\Common\wecom-data.qrc" />
     <ClCompile Include="..\QtWidgetsApplication1\Common\WecomDocumentCatalog.cpp" />
     <ClCompile Include="..\QtWidgetsApplication1\Common\WecomDocumentData.cpp" />
     <ClCompile Include="..\QtWidgetsApplication1\Common\WecomDocumentReader.cpp" />

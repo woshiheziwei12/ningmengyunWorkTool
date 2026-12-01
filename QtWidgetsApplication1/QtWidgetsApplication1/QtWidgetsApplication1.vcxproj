@@ -36,6 +36,9 @@
     <ClCompile Include="Common\WecomSessionStore.cpp" />
     <ClCompile Include="wecomdocumentwidget.cpp" />
     <ClCompile Include="Common\WecomBrowser.cpp" />
+    <ClCompile Include="Common\WecomDataOperation.cpp" />
+    <ClInclude Include="Common\WecomDataOperation.h" />
+    <QtRcc Include="Common\wecom-data.qrc" />
     <ClCompile Include="Common\WecomDocumentData.cpp" />
     <ClCompile Include="Common\WecomDocumentReader.cpp" />
   </ItemGroup>

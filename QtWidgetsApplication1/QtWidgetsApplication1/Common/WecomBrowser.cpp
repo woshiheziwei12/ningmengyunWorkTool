@@ -1,10 +1,12 @@
 #include "WecomBrowser.h"
+#include "WecomDocumentData.h"
 #include "LemonWorkToolPaths.h"
 #include "WecomSessionStore.h"
 #include "../ThirdParty/WebView2/include/WebView2.h"
 #include <wrl.h>
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
 #include <QDateTime>
 #include <QSet>
 #include <QCoreApplication>
@@ -93,12 +95,13 @@ struct WecomBrowser::Impl {
     bool initializing = false;
     bool sessionReady = false;
     bool resetting = false;
+    bool dataRendering = false;
     bool retryPendingNavigation = false;
     quint64 generation = 0;
     QUrl pendingUrl;
     QString channel = QUuid::createUuid().toString(QUuid::WithoutBraces);
     QString profileDirectory;
-    std::unique_ptr<QLockFile> profileLock;
+    std::shared_ptr<QLockFile> profileLock;
     int nextRequest = 0;
     QMap<int, Reply> replies;
 };
@@ -129,7 +132,7 @@ WecomBrowser::~WecomBrowser()
 
 void WecomBrowser::navigate(const QUrl &url)
 {
-    if (!isDocumentOrigin(url)) { emit browserError(QStringLiteral("仅允许打开企业微信文档网站。")); return; }
+    if (!isDocumentOrigin(url) && !WecomDocument::isEditorUrl(url)) { emit browserError(QStringLiteral("仅允许打开企业微信文档网站。")); return; }
     d->pendingUrl = url;
     d->retryPendingNavigation = true;
     cancelRequests();
@@ -212,7 +215,7 @@ void WecomBrowser::initialize()
         emit browserError(QStringLiteral("无法创建企业微信登录配置目录。")); return;
     }
     if (!d->profileLock) {
-        auto lock = std::make_unique<QLockFile>(QDir(profile).filePath("reader.lock"));
+        auto lock = std::make_shared<QLockFile>(QDir(profile).filePath("reader.lock"));
         lock->setStaleLockTime(0);
         if (!lock->tryLock()) {
             emit browserError(QStringLiteral("企业微信浏览器配置正在使用或无法锁定，请等待其他读取任务退出后再试。"));
@@ -315,6 +318,11 @@ void WecomBrowser::initialize()
                     ComPtr<ICoreWebView2_2> web2;
                     if (FAILED(state.web.As(&web2))) { emit guard->browserError(QStringLiteral("WebView2 Runtime 版本过低，请更新后重试。")); return S_OK; }
                     web2->get_CookieManager(&state.cookies);
+                    web2->add_DOMContentLoaded(Callback<ICoreWebView2DOMContentLoadedEventHandler>(
+                        [guard, generation](ICoreWebView2 *, ICoreWebView2DOMContentLoadedEventArgs *) -> HRESULT {
+                            if (guard && guard->d->generation == generation) emit guard->documentDomLoaded();
+                            return S_OK;
+                        }).Get(), &token);
                     web2->add_WebResourceResponseReceived(Callback<ICoreWebView2WebResourceResponseReceivedEventHandler>(
                         [guard, generation](ICoreWebView2 *, ICoreWebView2WebResourceResponseReceivedEventArgs *args) -> HRESULT {
                             if (!guard || guard->d->generation != generation) return S_OK;
@@ -470,6 +478,30 @@ void WecomBrowser::get(const QUrl &url, Reply reply)
     });
 }
 
+WecomBrowser *WecomBrowser::createVerificationBrowser()
+{
+    auto *peer = new WecomBrowser(this, d->profileDirectory);
+    peer->hide();
+    peer->d->profileLock = d->profileLock;
+    return peer;
+}
+
+void WecomBrowser::runDataRequest(const QJsonObject &request, Reply reply)
+{
+    if (!d->web || d->resetting) { reply({{"code","not_ready"}}, {}); return; }
+    QFile scriptFile(":/wecom/data.js");
+    if (!scriptFile.open(QIODevice::ReadOnly)) { reply({}, QStringLiteral("缺少企业微信文档适配器。")); return; }
+    const QString script = QString::fromUtf8(scriptFile.readAll()) + "("
+        + QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)) + ")";
+    const HRESULT hr = d->web->ExecuteScript(script.toStdWString().c_str(),
+        Callback<ICoreWebView2ExecuteScriptCompletedHandler>([reply](HRESULT result, LPCWSTR json) -> HRESULT {
+            const auto data = QJsonDocument::fromJson(QString::fromWCharArray(json ? json : L"").toUtf8()).object();
+            reply(data, FAILED(result) || data.isEmpty() ? QStringLiteral("编辑器接口响应异常。") : QString());
+            return S_OK;
+        }).Get());
+    if (FAILED(hr)) reply({}, hrError(QStringLiteral("调用文档数据接口"), hr));
+}
+
 void WecomBrowser::cancelRequests() { d->replies.clear(); }
 void WecomBrowser::stop()
 {
@@ -482,8 +514,14 @@ void WecomBrowser::syncBounds()
     if (!d->controller || d->resetting) return;
     RECT bounds{}; GetClientRect(reinterpret_cast<HWND>(winId()), &bounds);
     d->controller->put_Bounds(bounds);
-    d->controller->put_IsVisible(isVisible() ? TRUE : FALSE);
+    d->controller->put_IsVisible(isVisible() || d->dataRendering ? TRUE : FALSE);
     d->controller->NotifyParentWindowPositionChanged();
+}
+void WecomBrowser::setDataRendering(bool enabled)
+{
+    // The editor initializes its document model on an animation frame, including in a hidden host.
+    d->dataRendering = enabled;
+    syncBounds();
 }
 void WecomBrowser::resizeEvent(QResizeEvent *event) { QWidget::resizeEvent(event); syncBounds(); }
 void WecomBrowser::showEvent(QShowEvent *event) { QWidget::showEvent(event); syncBounds(); }

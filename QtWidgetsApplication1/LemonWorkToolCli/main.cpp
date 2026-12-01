@@ -402,7 +402,7 @@ int main(int argc, char *argv[])
     QStringList startupArguments;
     for (int i = 0; i < argc; ++i) startupArguments.append(QString::fromLocal8Bit(argv[i]));
     const QStringList command = CliArguments::parse(startupArguments).positionals();
-    const bool browserCommand = command == QStringList{"wecom", "read"} || command == QStringList{"wecom", "login"};
+    const bool browserCommand = command == QStringList{"wecom", "data"} || command == QStringList{"wecom", "read"} || command == QStringList{"wecom", "login"};
     std::unique_ptr<QCoreApplication> app;
     if (browserCommand) {
         QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);

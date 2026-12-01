@@ -19,8 +19,8 @@ struct RequestFrame {
 };
 }
 
-LocalToolServer::LocalToolServer(Handler handler, int timeoutMs, QJsonObject timeoutResponse, QObject *parent)
-    : QObject(parent), m_handler(std::move(handler)), m_timeoutMs(timeoutMs), m_timeoutResponse(std::move(timeoutResponse))
+LocalToolServer::LocalToolServer(Handler handler, int timeoutMs, QJsonObject timeoutResponse, QObject *parent, int maxRequestBytes)
+    : QObject(parent), m_handler(std::move(handler)), m_timeoutMs(timeoutMs), m_maxRequestBytes(maxRequestBytes), m_timeoutResponse(std::move(timeoutResponse))
 {
     m_server.setSocketOptions(QLocalServer::UserAccessOption);
     m_server.setMaxPendingConnections(MaxClients);
@@ -80,7 +80,7 @@ QJsonObject LocalToolServer::error(const QString &code, const QString &message, 
 
 void LocalToolServer::accept(QLocalSocket *socket)
 {
-    socket->setReadBufferSize(LocalToolEndpoint::MaxRequestBytes + 1);
+    socket->setReadBufferSize(m_maxRequestBytes + 1);
     connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
     const QPointer<QLocalSocket> peer(socket);
     const auto frame = std::make_shared<RequestFrame>();
@@ -100,7 +100,7 @@ void LocalToolServer::accept(QLocalSocket *socket)
     const auto consume = [this, peer, frame, reply]() {
         if (!peer || frame->parsed || frame->replied) return;
         frame->input += peer->readAll();
-        if (frame->input.size() > LocalToolEndpoint::MaxRequestBytes) {
+        if (frame->input.size() > m_maxRequestBytes) {
             frame->parsed = true;
             reply(error("invalid_request", QStringLiteral("请求过大。")));
             return;

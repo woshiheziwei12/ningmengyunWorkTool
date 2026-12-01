@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QJsonObject>
+#include "LocalToolEndpoint.h"
 #include <QLocalServer>
 #include <functional>
 #include <memory>
@@ -14,7 +15,8 @@ class LocalToolServer final : public QObject
 public:
     using Reply = std::function<void(const QJsonObject &)>;
     using Handler = std::function<void(const QJsonObject &, Reply)>;
-    LocalToolServer(Handler handler, int timeoutMs, QJsonObject timeoutResponse, QObject *parent = nullptr);
+    LocalToolServer(Handler handler, int timeoutMs, QJsonObject timeoutResponse, QObject *parent = nullptr,
+                    int maxRequestBytes = LocalToolEndpoint::MaxRequestBytes);
     ~LocalToolServer() override;
     bool start(const QString &name, const QString &lockDirectory);
     bool isListening() const { return m_server.isListening(); }
@@ -28,6 +30,7 @@ private:
     std::unique_ptr<QLockFile> m_lock;
     Handler m_handler;
     int m_timeoutMs;
+    int m_maxRequestBytes;
     QJsonObject m_timeoutResponse;
     QString m_error;
 };

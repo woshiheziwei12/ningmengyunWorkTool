@@ -2,6 +2,7 @@
 #include "cliarguments.h"
 #include "cliresult.h"
 #include "Common/WecomBrowser.h"
+#include "Common/WecomDataOperation.h"
 #include "Common/WecomDocumentCatalog.h"
 #include "Common/WecomDocumentReader.h"
 #include "Common/LocalToolEndpoint.h"
@@ -12,6 +13,7 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFileInfo>
+#include <QFile>
 #include <QJsonDocument>
 #include <QLocalSocket>
 #include <QRegularExpression>
@@ -118,6 +120,61 @@ CliResult callLocalTool(const QString &command, const QString &service, const QJ
     if (!data.value("ok").toBool() && !error.value("code").toString().isEmpty())
         return localFailure(command, error.value("code").toString(), error.value("message").toString(), error.value("details").toObject());
     return localFailure(command, "invalid_response", QStringLiteral("桌面工具返回的响应缺少业务数据。"));
+}
+
+CliResult runEditorCommand(const CliArguments &args)
+{
+    const auto action = args.positionals().last();
+    const QString command = "wecom.editor." + action;
+    const QString optionsError = validateOptions(args, {"url-stdin"}, {"url"});
+    if (!optionsError.isEmpty() || args.has("url") == args.has("url-stdin"))
+        return localFailure(command, "invalid_request", optionsError.isEmpty()
+            ? QStringLiteral("请通过 --url 或 --url-stdin 指定目标文档。") : optionsError);
+    QString link = args.value("url");
+    if (args.has("url-stdin")) {
+        QTextStream stream(stdin, QIODevice::ReadOnly);
+        stream.setCodec("UTF-8");
+        link = stream.readLine(LocalToolEndpoint::MaxRequestBytes + 1);
+    }
+    const QUrl url(link.trimmed(), QUrl::StrictMode);
+    if (link.size() > LocalToolEndpoint::MaxRequestBytes || !WecomDocument::isEditorUrl(url))
+        return localFailure(command, "invalid_url", QStringLiteral("请提供完整的企业微信 HTTPS 文档分享链接。"));
+    QJsonObject request{{"protocolVersion",LocalToolEndpoint::ProtocolVersion},{"action",action},{"url",url.toString(QUrl::FullyEncoded)}};
+    return callLocalTool(command, "WecomEditor", request, 35000);
+}
+
+CliResult runDataCommand(const CliArguments &args)
+{
+    const QString command = "wecom.data";
+    const QString error = validateOptions(args, {}, {"input"});
+    if (!error.isEmpty() || args.values("input").size() != 1)
+        return localFailure(command, "invalid_request", error.isEmpty() ? QStringLiteral("请传 --input JSON文件，或 --input - 从标准输入读取。") : error);
+    QFile input(args.value("input"));
+    if (!(args.value("input") == "-" ? input.open(stdin, QIODevice::ReadOnly) : input.open(QIODevice::ReadOnly)))
+        return localFailure(command, "invalid_request", QStringLiteral("无法打开 JSON 输入。"));
+    const auto bytes = input.read(LocalToolEndpoint::MaxEditorRequestBytes + 1);
+    if (input.error() != QFileDevice::NoError || bytes.size() > LocalToolEndpoint::MaxEditorRequestBytes)
+        return localFailure(command, "invalid_request", QStringLiteral("JSON 读取失败或超过 1 MiB。"));
+    const auto request = QJsonDocument::fromJson(bytes).object();
+    const QString invalid = WecomData::validate(request);
+    if (!invalid.isEmpty()) return localFailure(command, "invalid_request", invalid);
+    const QJsonObject frame{{"protocolVersion",LocalToolEndpoint::ProtocolVersion},{"action","data"},{"request",request}};
+    if (QJsonDocument(frame).toJson(QJsonDocument::Compact).size()+1 > LocalToolEndpoint::MaxEditorRequestBytes)
+        return localFailure(command, "invalid_request", QStringLiteral("单次文档请求超过 1 MiB。"));
+    const auto remote = callLocalTool(command, "WecomEditor", frame, 80000);
+    if (remote.errorCode != "TOOL_NOT_RUNNING") return remote;
+    WecomBrowser browser;
+    QEventLoop loop;
+    CliResult result;
+    QTimer::singleShot(0, &loop, [&] {
+        WecomData::run(&browser, request, [&](QJsonObject data) {
+            const bool ok = data.take("ok").toBool();
+            result = ok ? CliResult::success(command, data) : localFailure(command, data.value("code").toString(), data.value("message").toString(), data.value("details").toObject());
+            loop.quit();
+        });
+    });
+    loop.exec();
+    return result;
 }
 
 // Hosts the same WebView2 reader as the GUI for the lifetime of a single command.
@@ -546,6 +603,13 @@ QJsonArray toolCommandHelp()
                 {"--timeout-ms", QStringLiteral("desktop 模式的等待上限，默认 5000 毫秒。")}}},
             {"examples", QJsonArray{".\\LemonWorkToolCli.exe auth cookie",
                 ".\\LemonWorkToolCli.exe auth cookie --source desktop --http-env Dev2"}}},
+        QJsonObject{{"name","wecom editor open"},{"usage","wecom editor open (--url URL | --url-stdin)"},
+            {"summary",QStringLiteral("在已运行的工作台打开当前账号的官方文档编辑器。直接传任意文档分享链接。")},
+            {"examples",QJsonArray{"$link | .\\LemonWorkToolCli.exe wecom editor open --url-stdin"}}},
+        QJsonObject{{"name","wecom data"},{"usage","wecom data --input REQUEST.json | --input -"},
+            {"summary",QStringLiteral("使用本人企微会话按 JSON 请求读取智能表格结构、分页读取记录或批量修改字段。写入后在独立页面重新读取核验。")},
+            {"options",QJsonObject{{"--input",QStringLiteral("UTF-8 JSON 文件或 -（标准输入）。包含 url、action（schema、read 或 write）和对应参数。")}}},
+            {"examples",QJsonArray{".\\LemonWorkToolCli.exe wecom data --input request.json"}}},
         QJsonObject{{"name", "wecom status"}, {"usage", "wecom status [--timeout-ms MS]"},
             {"summary", QStringLiteral("检查企业微信使用桌面接口还是独立读取模式。")},
             {"options", QJsonObject{{"--timeout-ms", QStringLiteral("等待上限，默认 5000 毫秒。")}}},
@@ -658,6 +722,8 @@ CliResult runDesktopCookieCommand(const CliArguments &args)
 CliResult runToolCommand(const CliArguments &args)
 {
     const QString name = args.positionals().join(' ');
+    if (name == "wecom data") return runDataCommand(args);
+    if (name == "wecom editor open") return runEditorCommand(args);
     if (name == "wecom status") return runWecomCommand(args, "wecom.status");
     if (name == "wecom documents list") return runWecomCommand(args, "wecom.documents.list");
     if (name == "wecom read") return runWecomCommand(args, "wecom.read");

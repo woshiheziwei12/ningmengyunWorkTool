@@ -210,6 +210,15 @@ QString documentIdFromUrl(const QUrl &url)
     static const QRegularExpression sheetPath(QStringLiteral("\\A/sheet/([A-Za-z0-9_-]+)\\z"));
     return sheetPath.match(url.path(QUrl::FullyEncoded)).captured(1);
 }
+bool isEditorUrl(const QUrl &url)
+{
+    if (!url.isValid() || url.scheme() != "https" || url.port(443) != 443 || url.authority().contains('@'))
+        return false;
+    if (url.host() != "doc.weixin.qq.com" && url.host() != "page.weixin.qq.com")
+        return false;
+    static const QRegularExpression path(QStringLiteral("\\A/[A-Za-z][A-Za-z0-9_-]*/[A-Za-z0-9_-]+/?\\z"));
+    return path.match(url.path(QUrl::FullyEncoded)).hasMatch();
+}
 bool validateUrl(const QUrl &url, QString *error)
 {
     const bool valid = !documentIdFromUrl(url).isEmpty();

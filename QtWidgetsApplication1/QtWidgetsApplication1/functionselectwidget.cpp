@@ -28,7 +28,7 @@ QString FunctionSelectWidget::categoryDescription(int category)
         QStringLiteral("整理科目名称与编码，让层级、格式和对应关系保持一致。"),
         QStringLiteral("集中处理凭证日期、科目引用与辅助核算异常。"),
         QStringLiteral("从备份解包、格式转换到整套修复，准备好你的数据文件。"),
-        QStringLiteral("检索 JSON、读取企业微信文档，或获取当前登录会话的快捷凭证。")};
+        QStringLiteral("检索 JSON、读写企业微信文档，或获取当前登录会话的快捷凭证。")};
     return descriptions.value(category);
 }
 
@@ -226,8 +226,8 @@ FunctionSelectWidget::FunctionSelectWidget(GlobalData *globalData, QWidget *pare
     addTool(24, QStringLiteral("科目余额表导账"),
         QStringLiteral("按来源软件上传余额、科目、凭证等原始表格，自动查询导账结果"),
         QStringLiteral("表"), "btnSubjectBalanceImport", "blue", false, QStringLiteral("云端任务"));
-    addTool(28, QStringLiteral("企业微信文档读取"),
-        QStringLiteral("扫码读取今天及之后的日期工作表，查看内容并导出 JSON"),
+    addTool(28, QStringLiteral("企业微信文档读写"),
+        QStringLiteral("用当前账号在线查看和编辑文档，读取工作表并导出 JSON"),
         QStringLiteral("文"), "btnWecomDocument", "amber", false, QStringLiteral("在线文档"));
     showCategory(0);
 }

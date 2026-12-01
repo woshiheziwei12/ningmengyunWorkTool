@@ -19,6 +19,7 @@ public:
     void read(const WecomDocument::Document &document, const QDate &fromDate = QDate::currentDate(),
               LoginPrompt prompt = LoginPrompt::Default);
     void cancel();
+    void forgetOpenPage() { m_openRequest.clear(); }
 signals:
     void loginRequired();
     void authenticated();

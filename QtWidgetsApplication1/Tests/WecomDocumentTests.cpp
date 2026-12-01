@@ -171,6 +171,11 @@ void runTests() {
     require(!validateUrl(QUrl("https://doc.weixin.qq.com.evil.test/sheet/" + documentId()), &error), "lookalike host rejected");
     require(validateUrl(QUrl("https://doc.weixin.qq.com/sheet/other"), &error), "another WeCom spreadsheet accepted");
     require(!validateUrl(QUrl("https://doc.weixin.qq.com/doc/other"), &error), "non-spreadsheet link rejected");
+    require(isEditorUrl(QUrl("https://doc.weixin.qq.com/doc/other"))
+        && isEditorUrl(QUrl("https://doc.weixin.qq.com/smartsheet/unlisted?tab=sheet2"))
+        && isEditorUrl(QUrl("https://page.weixin.qq.com/smartpage/unlisted")), "editor accepts uncatalogued official documents");
+    require(!isEditorUrl(QUrl("https://doc.weixin.qq.com.example.org/doc/other"))
+        && !isEditorUrl(QUrl("https://someone@doc.weixin.qq.com/smartsheet/other")), "editor validates the official origin");
     require(!validateUrl(QUrl("https://doc.weixin.qq.com/sheet/other%2Fextra"), &error), "nested path rejected");
     require(!validateUrl(QUrl("http://doc.weixin.qq.com/sheet/" + documentId()), &error), "http rejected");
     Sheet sheet; sheet.id="10-15"; sheet.name="10-15";

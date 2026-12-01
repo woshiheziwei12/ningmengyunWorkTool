@@ -52,6 +52,8 @@ QUrl defaultUrl();
 // Returns the ID of a supported WeCom sheet URL, or an empty string.
 QString documentIdFromUrl(const QUrl &url);
 bool validateUrl(const QUrl &url, QString *error);
+// The interactive editor accepts official document links independently of the snapshot format.
+bool isEditorUrl(const QUrl &url);
 // Parses the shared date filter. An omitted value starts at the local date.
 QDate fromDate(const QJsonValue &value);
 QDate sheetDate(const QString &name, int year);

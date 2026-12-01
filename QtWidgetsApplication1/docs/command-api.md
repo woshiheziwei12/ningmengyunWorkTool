@@ -30,6 +30,29 @@
 .\LemonWorkToolCli.exe auth cookie --source desktop --http-env Dev2
 ```
 
+### `wecom editor open`
+
+在已运行的工作台打开当前账号的官方文档编辑器。直接传任意文档分享链接。
+
+`wecom editor open (--url URL | --url-stdin)`
+
+
+```powershell
+$link | .\LemonWorkToolCli.exe wecom editor open --url-stdin
+```
+
+### `wecom data`
+
+使用本人企微会话按 JSON 请求读取智能表格结构、分页读取记录或批量修改字段。写入后在独立页面重新读取核验。
+
+`wecom data --input REQUEST.json | --input -`
+
+- `--input` UTF-8 JSON 文件或 -（标准输入）。包含 url、action（schema、read 或 write）和对应参数。
+
+```powershell
+.\LemonWorkToolCli.exe wecom data --input request.json
+```
+
 ### `wecom status`
 
 检查企业微信使用桌面接口还是独立读取模式。
@@ -218,6 +241,10 @@ $cookie = $reply.data.ningmengCookie
 工具未启动或停在登录界面时，工作台通道尚未就绪，CLI 返回 `TOOL_NOT_RUNNING`。通道已就绪而当前会话取不到 Cookie 时返回 `AUTH_REQUIRED`。环境切换中返回 `BUSY`，指定环境与实际不符返回 `ENVIRONMENT_MISMATCH`。
 
 同一 Windows 用户同时运行多个工作台时，CLI 连接最先取得 Auth 通道的实例。`--http-env` 校验该实例的环境。需要改用另一实例时，退出当前提供通道的工作台，再重新启动并登录目标工作台，由它注册通道。
+
+## 企业微信数据接口
+
+AI 可直接调用 `wecom data --input request.json`，也可以把同一份 UTF-8 JSON 通过标准输入传给 `wecom data --input -`。任意智能表格链接均按本人会话访问。先用 `schema` 了解字段，用 `read` 获取记录 ID，后续可直接用已知 ID 提交 `write`。文档不需要提前保存到清单。详见[请求示例和返回值](wecom-document-reader.md)。
 
 ## 企业微信调用流程
 

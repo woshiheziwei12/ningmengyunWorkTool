@@ -360,6 +360,19 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     if (!packageEndpoint.isEmpty() && QStandardPaths::isTestModeEnabled())
         packageEndpoint += ".test." + QString::number(QCoreApplication::applicationPid());
     const QString dataDirectory = LemonWorkToolPaths::userDataDirectory();
+    auto *editorServer = new LocalToolServer([this](const QJsonObject &request, LocalToolServer::Reply reply) {
+        if (!isEnabled() || QApplication::activeModalWidget()) {
+            reply(LocalToolServer::error("busy", QStringLiteral("工作台暂时不可用。"))); return;
+        }
+        ensureWecomDocument();
+        m_pWecomDocumentWidget->handleEditorRequest(request, std::move(reply));
+    }, 75000, LocalToolServer::error("editor_timeout", QStringLiteral("编辑器响应超时，请核对文档后再操作。")),
+        this, LocalToolEndpoint::MaxEditorRequestBytes);
+    QString editorEndpoint = LocalToolEndpoint::name("WecomEditor");
+    if (!editorEndpoint.isEmpty() && QStandardPaths::isTestModeEnabled())
+        editorEndpoint += ".test." + QString::number(QCoreApplication::applicationPid());
+    if (!dataDirectory.isEmpty() && !editorServer->start(editorEndpoint, QDir(dataDirectory).filePath("DesktopBridge")))
+        AppLogger::warning(editorServer->errorText());
     if (!dataDirectory.isEmpty() && !m_packageLocalServer->start(packageEndpoint, QDir(dataDirectory).filePath("DesktopBridge"))) {
         AppLogger::warning(m_packageLocalServer->errorText());
     }
@@ -720,7 +733,7 @@ void QtWidgetsApplication1::showJsonQuery()
 
 void QtWidgetsApplication1::showWecomDocument()
 {
-    updatePageHeader(QStringLiteral("企业微信文档读取"), QStringLiteral("扫码登录，获取工作表并导出 JSON"));
+    updatePageHeader(QStringLiteral("企业微信文档读写"), QStringLiteral("通过链接查看或编辑文档，获取工作表并导出 JSON"));
     ensureWecomDocument();
     showToolPage(m_pWecomDocumentWidget);
 }

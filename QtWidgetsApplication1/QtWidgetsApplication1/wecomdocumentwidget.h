@@ -22,6 +22,7 @@ public:
     // Reads the pinned document, a saved document, or a temporary URL.
     void readForAssistant(const QDate &fromDate, const QString &documentId, const QUrl &url, WecomLocalServer::Reply reply);
     void setAssistantStatus(const QString &message);
+    void handleEditorRequest(const QJsonObject &request, WecomLocalServer::Reply reply);
 signals:
     void backToMain();
 private:
@@ -29,6 +30,7 @@ private:
     void populateDocuments(const QUrl &selected = {});
     // Prompts for a temporary visit or saves a named binding.
     void openDocumentDialog(bool saveToCatalog);
+    void openEditor(const QUrl &url);
     // Adds an in-memory choice and starts loading it using the regular reader.
     void accessTemporaryDocument(const QUrl &url);
     QUrl selectedDocumentUrl() const;
@@ -52,6 +54,9 @@ private:
     QPushButton *m_export;
     QTabWidget *m_tabs;
     QDialog *m_loginDialog;
+    QLabel *m_browserHelp;
+    bool m_editing = false;
+    bool m_dataBusy = false;
     WecomBrowser *m_browser;
     WecomDocumentReader *m_reader;
     WecomDocument::Snapshot m_snapshot;
