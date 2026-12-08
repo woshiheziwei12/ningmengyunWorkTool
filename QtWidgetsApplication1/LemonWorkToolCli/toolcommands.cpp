@@ -88,10 +88,12 @@ CliResult callLocalTool(const QString &command, const QString &service, const QJ
         return localFailure(command, "tool_not_running", QStringLiteral("打开新版桌面工具并进入工作台后重试，工具可以缩到托盘。"));
     }
 
+    const double connectedMs = timer.nsecsElapsed() / 1000000.0;
     const QByteArray frame = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
     if (socket.write(frame) != frame.size())
         return localFailure(command, "connection_failed", QStringLiteral("无法向桌面工具发送请求。"));
     socket.flush();
+    const double sentMs = timer.nsecsElapsed() / 1000000.0;
 
     QByteArray response;
     for (;;) {
@@ -111,15 +113,23 @@ CliResult callLocalTool(const QString &command, const QString &service, const QJ
         socket.waitForReadyRead(remaining);
     }
 
+    const double receivedMs = timer.nsecsElapsed() / 1000000.0;
     const auto data = QJsonDocument::fromJson(response).object();
+    const auto measured = [&](CliResult result) {
+        const double completedMs = timer.nsecsElapsed() / 1000000.0;
+        result.timings = {{"pipeConnectMs",connectedMs}, {"pipeSendMs",sentMs-connectedMs},
+            {"pipeWaitMs",receivedMs-sentMs}, {"pipeDecodeMs",completedMs-receivedMs},
+            {"pipeRoundTripMs",completedMs}};
+        return result;
+    };
     if (data.value("protocolVersion") != QJsonValue(LocalToolEndpoint::ProtocolVersion) || !data.value("ok").isBool())
-        return localFailure(command, "invalid_response", QStringLiteral("桌面工具未返回预期版本的 JSON 响应。"));
+        return measured(localFailure(command, "invalid_response", QStringLiteral("桌面工具未返回预期版本的 JSON 响应。")));
     if (data.value("ok").toBool() && data.value("data").isObject())
-        return CliResult::success(command, data.value("data").toObject());
+        return measured(CliResult::success(command, data.value("data").toObject()));
     const auto error = data.value("error").toObject();
     if (!data.value("ok").toBool() && !error.value("code").toString().isEmpty())
-        return localFailure(command, error.value("code").toString(), error.value("message").toString(), error.value("details").toObject());
-    return localFailure(command, "invalid_response", QStringLiteral("桌面工具返回的响应缺少业务数据。"));
+        return measured(localFailure(command, error.value("code").toString(), error.value("message").toString(), error.value("details").toObject()));
+    return measured(localFailure(command, "invalid_response", QStringLiteral("桌面工具返回的响应缺少业务数据。")));
 }
 
 CliResult runEditorCommand(const CliArguments &args)
@@ -146,7 +156,7 @@ CliResult runEditorCommand(const CliArguments &args)
 CliResult runDataCommand(const CliArguments &args)
 {
     const QString command = "wecom.data";
-    const QString error = validateOptions(args, {}, {"input"});
+    const QString error = validateOptions(args, {"pipe-only"}, {"input"});
     if (!error.isEmpty() || args.values("input").size() != 1)
         return localFailure(command, "invalid_request", error.isEmpty() ? QStringLiteral("请传 --input JSON文件，或 --input - 从标准输入读取。") : error);
     QFile input(args.value("input"));
@@ -162,7 +172,7 @@ CliResult runDataCommand(const CliArguments &args)
     if (QJsonDocument(frame).toJson(QJsonDocument::Compact).size()+1 > LocalToolEndpoint::MaxEditorRequestBytes)
         return localFailure(command, "invalid_request", QStringLiteral("单次文档请求超过 1 MiB。"));
     const auto remote = callLocalTool(command, "WecomEditor", frame, 80000);
-    if (remote.errorCode != "TOOL_NOT_RUNNING") return remote;
+    if (args.has("pipe-only") || remote.errorCode != "TOOL_NOT_RUNNING") return remote;
     WecomBrowser browser;
     QEventLoop loop;
     CliResult result;
@@ -333,6 +343,8 @@ CliResult runWecomCommand(const CliArguments &args, const QString &command)
     const auto selected = manual ? catalog.entryForUrl(url) : catalog.entryForRead(document);
     if (selected.url.isEmpty())
         return localFailure(command, "document_not_found", QStringLiteral("当前表格清单中没有此文档。"));
+    if (WecomDocument::isSmartSheetUrl(selected.url))
+        return localFailure(command, "unsupported_document_type", QStringLiteral("智能表格请使用 wecom data 读取，或在工作台打开智能表格。"));
     const int remaining = timeout - int(budget.elapsed());
     if (remaining <= 0)
         return localFailure(command, "read_timeout", QStringLiteral("等待企业微信操作超时。"));
@@ -606,9 +618,10 @@ QJsonArray toolCommandHelp()
         QJsonObject{{"name","wecom editor open"},{"usage","wecom editor open (--url URL | --url-stdin)"},
             {"summary",QStringLiteral("在已运行的工作台打开当前账号的官方文档编辑器。直接传任意文档分享链接。")},
             {"examples",QJsonArray{"$link | .\\LemonWorkToolCli.exe wecom editor open --url-stdin"}}},
-        QJsonObject{{"name","wecom data"},{"usage","wecom data --input REQUEST.json | --input -"},
+        QJsonObject{{"name","wecom data"},{"usage","wecom data (--input REQUEST.json | --input -) [--pipe-only]"},
             {"summary",QStringLiteral("使用本人企微会话按 JSON 请求读取智能表格结构、分页读取记录或批量修改字段。写入后在独立页面重新读取核验。")},
-            {"options",QJsonObject{{"--input",QStringLiteral("UTF-8 JSON 文件或 -（标准输入）。包含 url、action（schema、read 或 write）和对应参数。")}}},
+            {"options",QJsonObject{{"--input",QStringLiteral("UTF-8 JSON 文件或 -（标准输入）。包含 url、action（schema、read 或 write）和对应参数。")},
+                {"--pipe-only",QStringLiteral("仅连接运行中的桌面管道，跳过 CLI 图形界面初始化；工作台不在线时直接返回 TOOL_NOT_RUNNING。")}}},
             {"examples",QJsonArray{".\\LemonWorkToolCli.exe wecom data --input request.json"}}},
         QJsonObject{{"name", "wecom status"}, {"usage", "wecom status [--timeout-ms MS]"},
             {"summary", QStringLiteral("检查企业微信使用桌面接口还是独立读取模式。")},

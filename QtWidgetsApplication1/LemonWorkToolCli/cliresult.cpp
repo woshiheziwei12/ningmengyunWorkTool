@@ -55,6 +55,7 @@ QJsonObject CliResult::toJson() const
     root["requestId"] = requestId;
     root["timestamp"] = timestamp;
     root["durationMs"] = QString::number(durationMs).toDouble();
+    if (!timings.isEmpty()) root["timings"] = timings;
     root["warnings"] = QJsonArray();
 
     if (ok)

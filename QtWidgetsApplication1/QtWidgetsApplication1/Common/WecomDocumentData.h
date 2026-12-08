@@ -51,6 +51,10 @@ QString documentId();
 QUrl defaultUrl();
 // Returns the ID of a supported WeCom sheet URL, or an empty string.
 QString documentIdFromUrl(const QUrl &url);
+// Saved tables may be ordinary sheets or smart sheets; snapshot validation stays separate.
+QString tableIdFromUrl(const QUrl &url);
+bool isSmartSheetUrl(const QUrl &url);
+bool validateTableUrl(const QUrl &url, QString *error = nullptr);
 bool validateUrl(const QUrl &url, QString *error);
 // The interactive editor accepts official document links independently of the snapshot format.
 bool isEditorUrl(const QUrl &url);

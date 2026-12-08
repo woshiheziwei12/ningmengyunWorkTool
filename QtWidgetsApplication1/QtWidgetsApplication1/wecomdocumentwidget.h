@@ -28,9 +28,11 @@ signals:
 private:
     // Rebuilds the saved choices and selects a newly saved link when supplied.
     void populateDocuments(const QUrl &selected = {});
+    void updateSelectedDocumentActions();
     // Prompts for a temporary visit or saves a named binding.
     void openDocumentDialog(bool saveToCatalog);
     void openEditor(const QUrl &url);
+    void saveEditorSession();
     // Adds an in-memory choice and starts loading it using the regular reader.
     void accessTemporaryDocument(const QUrl &url);
     QUrl selectedDocumentUrl() const;
@@ -57,6 +59,9 @@ private:
     QLabel *m_browserHelp;
     bool m_editing = false;
     bool m_dataBusy = false;
+    bool m_sessionSaving = false;
+    bool m_saveAgain = false;
+    QUrl m_loginTarget;
     WecomBrowser *m_browser;
     WecomDocumentReader *m_reader;
     WecomDocument::Snapshot m_snapshot;

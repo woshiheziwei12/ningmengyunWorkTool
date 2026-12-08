@@ -398,11 +398,15 @@ CliResult route(const CliArguments &args)
 
 int main(int argc, char *argv[])
 {
+    QElapsedTimer processTimer;
+    processTimer.start();
     // Only the commands that can host WebView2 need a Windows widget application.
     QStringList startupArguments;
     for (int i = 0; i < argc; ++i) startupArguments.append(QString::fromLocal8Bit(argv[i]));
-    const QStringList command = CliArguments::parse(startupArguments).positionals();
-    const bool browserCommand = command == QStringList{"wecom", "data"} || command == QStringList{"wecom", "read"} || command == QStringList{"wecom", "login"};
+    const auto startup = CliArguments::parse(startupArguments);
+    const QStringList command = startup.positionals();
+    const bool browserCommand = (command == QStringList{"wecom", "data"} && !startup.has("pipe-only"))
+        || command == QStringList{"wecom", "read"} || command == QStringList{"wecom", "login"};
     std::unique_ptr<QCoreApplication> app;
     if (browserCommand) {
         QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
@@ -415,6 +419,7 @@ int main(int argc, char *argv[])
     QCoreApplication::setApplicationVersion("0.1.0");
 
     AppLogger::initialize();
+    const auto startupMs = processTimer.elapsed();
     QElapsedTimer timer;
     timer.start();
 
@@ -436,6 +441,9 @@ int main(int argc, char *argv[])
     }
 
     result.durationMs = timer.elapsed();
+    result.timings["startupMs"] = double(startupMs);
+    result.timings["commandMs"] = double(result.durationMs);
+    result.timings["totalMs"] = double(processTimer.elapsed());
     result.logPath = QDir::toNativeSeparators(AppLogger::logFilePath());
     if (args.positionals() == QStringList{"wecom", "read"} && args.has("legacy-json")) {
         QJsonObject response{{"protocolVersion", LocalToolEndpoint::ProtocolVersion}, {"ok", result.ok}};

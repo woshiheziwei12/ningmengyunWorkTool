@@ -219,6 +219,24 @@ bool isEditorUrl(const QUrl &url)
     static const QRegularExpression path(QStringLiteral("\\A/[A-Za-z][A-Za-z0-9_-]*/[A-Za-z0-9_-]+/?\\z"));
     return path.match(url.path(QUrl::FullyEncoded)).hasMatch();
 }
+QString tableIdFromUrl(const QUrl &url)
+{
+    const auto sheet = documentIdFromUrl(url);
+    if (!sheet.isEmpty()) return sheet;
+    if (!isEditorUrl(url) || url.host() != "doc.weixin.qq.com") return {};
+    static const QRegularExpression path(QStringLiteral("\\A/smartsheet/([A-Za-z0-9_-]+)/?\\z"));
+    return path.match(url.path(QUrl::FullyEncoded)).captured(1);
+}
+bool isSmartSheetUrl(const QUrl &url)
+{
+    return !tableIdFromUrl(url).isEmpty() && url.path().startsWith("/smartsheet/");
+}
+bool validateTableUrl(const QUrl &url, QString *error)
+{
+    const bool valid = !tableIdFromUrl(url).isEmpty();
+    if (!valid && error) *error = QStringLiteral("请输入 https://doc.weixin.qq.com/sheet/ 或 /smartsheet/ 开头的企业微信表格链接。");
+    return valid;
+}
 bool validateUrl(const QUrl &url, QString *error)
 {
     const bool valid = !documentIdFromUrl(url).isEmpty();

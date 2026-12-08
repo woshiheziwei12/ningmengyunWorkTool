@@ -32,6 +32,7 @@ public:
     QString requestId;
     QString timestamp;
     qint64 durationMs = 0;
+    QJsonObject timings;
     QJsonObject data;
     QString errorCode;
     QString errorMessage;

@@ -3,6 +3,7 @@
 #include <QPointer>
 #include <QUrlQuery>
 #include <QVariant>
+#include <QDebug>
 
 namespace {
 constexpr int StandaloneVerificationMs = 12000;
@@ -14,7 +15,7 @@ WecomDocumentReader::WecomDocumentReader(WecomBrowser *browser, QObject *parent)
 {
     qRegisterMetaType<WecomDocument::Snapshot>();
     m_loginTimeout.setSingleShot(true);
-    connect(&m_loginTimeout, &QTimer::timeout, this, [this]() { fail(QStringLiteral("登录或文档加载超时，请重新扫码。")); });
+    connect(&m_loginTimeout, &QTimer::timeout, this, [this]() { fail(QStringLiteral("登录或文档加载超时，请检查页面；登录失效时重新扫码，无权限时申请访问。")); });
     connect(browser, &WecomBrowser::browserError, this, [this](const QString &message) {
         m_openRequest.clear();
         if (m_busy) fail(message);
@@ -31,7 +32,11 @@ WecomDocumentReader::WecomDocumentReader(WecomBrowser *browser, QObject *parent)
         if (!m_busy || !m_waitingBootstrap || QUrlQuery(url).queryItemValue("id") != m_snapshot.documentId) return;
         WecomDocument::Metadata metadata; QString error;
         // The official page may first issue an unauthenticated request. Keep the login window open.
-        if (!WecomDocument::parseMetadata(response, &metadata, &error, m_document)) return;
+        if (!WecomDocument::parseMetadata(response, &metadata, &error, m_document)) {
+            qInfo() << "[WecomRead] metadata-not-ready document=" << m_snapshot.documentId << "generation=" << m_generation;
+            return;
+        }
+        qInfo() << "[WecomRead] authenticated document=" << m_snapshot.documentId << "generation=" << m_generation;
         m_openRequest = url; m_waitingBootstrap = false; m_loginTimeout.stop();
         emit authenticated();
         const int generation = m_generation; QPointer<WecomDocumentReader> guard(this);
@@ -78,6 +83,8 @@ void WecomDocumentReader::begin(const WecomDocument::Document &document, bool re
     ++m_generation; m_readAfterLogin = readAfterLogin; m_document = document;
     m_snapshot = {};
     m_snapshot.documentId = WecomDocument::documentIdFromUrl(url);
+    qInfo() << "[WecomRead] begin document=" << m_snapshot.documentId << "generation=" << m_generation
+        << "readAfterLogin=" << readAfterLogin << "savedSession=" << m_browser->hasSavedSession();
     m_snapshot.fromDate = date;
     m_snapshot.selection = document.selection;
     m_sheetIndex = 0;
@@ -164,6 +171,8 @@ void WecomDocumentReader::readNextSheet(int retry)
 }
 void WecomDocumentReader::finish()
 {
+    qInfo() << "[WecomRead] finish document=" << m_snapshot.documentId << "generation=" << m_generation
+        << "sheetCount=" << m_snapshot.sheets.size() << "cancelled=" << m_snapshot.cancelled;
     m_snapshot.fetchedAt = QDateTime::currentDateTimeUtc();
     // Finish persistence before releasing the busy guard, including sign-in without a read.
     const int generation = m_generation; QPointer<WecomDocumentReader> guard(this);
@@ -174,6 +183,8 @@ void WecomDocumentReader::finish()
 }
 void WecomDocumentReader::fail(const QString &message)
 {
+    qWarning() << "[WecomRead] failed document=" << m_snapshot.documentId << "generation=" << m_generation
+        << "waitingLogin=" << m_waitingBootstrap;
     ++m_generation; m_loginTimeout.stop(); m_waitingBootstrap = false;
     m_browser->stop(); setBusy(false); emit failed(message);
 }

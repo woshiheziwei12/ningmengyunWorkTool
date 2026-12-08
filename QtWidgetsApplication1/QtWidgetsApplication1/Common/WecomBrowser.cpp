@@ -20,6 +20,11 @@
 #include <QResizeEvent>
 #include <QShowEvent>
 #include <QHideEvent>
+#include <QWindow>
+#include <QDebug>
+#include <QCryptographicHash>
+#include <QUrlQuery>
+#include <algorithm>
 
 using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
@@ -32,6 +37,7 @@ bool isDocumentOrigin(const QUrl &url)
 bool isBrowserUnavailable(HRESULT hr)
 {
     return hr == HRESULT_FROM_WIN32(ERROR_INVALID_STATE) || hr == RO_E_CLOSED
+        || hr == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE)
         || hr == RPC_E_DISCONNECTED || hr == HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE);
 }
 QString hrError(const QString &stage, HRESULT hr)
@@ -97,8 +103,14 @@ struct WecomBrowser::Impl {
     bool resetting = false;
     bool dataRendering = false;
     bool retryPendingNavigation = false;
+    HWND host = nullptr;
+    QByteArray savedDigest;
     quint64 generation = 0;
+    UINT64 navigationId = 0;
+    quint64 targetEpoch = 0;
     QUrl pendingUrl;
+    QUrl navigatedUrl;
+    QJsonObject initialTarget;
     QString channel = QUuid::createUuid().toString(QUuid::WithoutBraces);
     QString profileDirectory;
     std::shared_ptr<QLockFile> profileLock;
@@ -119,6 +131,53 @@ QString WecomBrowser::defaultProfileDirectory()
     return root.isEmpty() ? QString() : QDir(root).filePath("WecomWebView");
 }
 
+QString WecomBrowser::diagnosticId() const { return d->channel; }
+
+QUrl WecomBrowser::resolveReusableTarget(const QUrl &navigation, const QUrl &requested,
+    const QJsonObject &initialTarget)
+{
+    if (!isDocumentOrigin(navigation) || !isDocumentOrigin(requested)
+        || navigation.path() != requested.path() || !requested.path().startsWith("/smartsheet/")
+        || !navigation.userInfo().isEmpty() || !requested.userInfo().isEmpty()) return {};
+    QUrlQuery previous(navigation), query(requested);
+    for (const auto &items : {previous.queryItems(), query.queryItems()}) {
+        QSet<QString> keys;
+        for (const auto &item : items) {
+            if (keys.contains(item.first)) return {};
+            keys.insert(item.first);
+        }
+    }
+    if (!query.hasQueryItem("viewId") && previous.queryItemValue("tab") != query.queryItemValue("tab")) return {};
+    for (const auto &key : {QStringLiteral("tab"), QStringLiteral("viewId")}) {
+        if (query.hasQueryItem(key)) {
+            if (query.queryItemValue(key).isEmpty()) return {};
+        } else {
+            // Removing an explicit selector asks for the site's default, not the old selector.
+            if (previous.hasQueryItem(key)) return {};
+            if (initialTarget.value("documentId").toString() != requested.path().section('/', -1)) return {};
+            const QString resolved = initialTarget.value(key == "tab" ? "sheetId" : "viewId").toString();
+            if (resolved.isEmpty()) return {};
+            query.addQueryItem(key, resolved);
+        }
+        previous.removeAllQueryItems(key);
+    }
+    QUrlQuery remaining(query);
+    remaining.removeAllQueryItems("tab"); remaining.removeAllQueryItems("viewId");
+    auto left = previous.queryItems(QUrl::FullyEncoded), right = remaining.queryItems(QUrl::FullyEncoded);
+    std::sort(left.begin(), left.end()); std::sort(right.begin(), right.end());
+    // Sharing/auth and unknown query parameters retain their meaning; only order and fragment are ignored.
+    if (left != right) return {};
+    QUrl resolved(requested); resolved.setQuery(query); resolved.setFragment(QString());
+    return resolved;
+}
+
+QUrl WecomBrowser::reusableDocumentUrl(const QUrl &url) const
+{
+    if (!d->web || !d->sessionReady || d->resetting || !d->host || !IsWindow(d->host)
+        || !windowHandle() || !windowHandle()->handle() || !d->pendingUrl.isEmpty()) return {};
+    return resolveReusableTarget(d->navigatedUrl, url, d->initialTarget);
+}
+
 WecomBrowser::~WecomBrowser()
 {
     d->replies.clear();
@@ -132,11 +191,36 @@ WecomBrowser::~WecomBrowser()
 
 void WecomBrowser::navigate(const QUrl &url)
 {
+    ++d->targetEpoch;
+    d->initialTarget = {};
     if (!isDocumentOrigin(url) && !WecomDocument::isEditorUrl(url)) { emit browserError(QStringLiteral("仅允许打开企业微信文档网站。")); return; }
     d->pendingUrl = url;
     d->retryPendingNavigation = true;
+    qInfo().noquote() << "[WecomBrowser] navigate browser=" << d->channel
+        << "host=" << url.host() << "document=" << (WecomDocument::isEditorUrl(url) ? url.path().section('/', -1) : QString())
+        << "generation=" << d->generation << "controller=" << bool(d->controller)
+        << "nativeValid=" << bool(d->host && IsWindow(d->host));
     cancelRequests();
+    if (d->web && (!d->host || !IsWindow(d->host) || !windowHandle() || !windowHandle()->handle())) {
+        resetFailedBrowser(QStringLiteral("文档窗口已关闭，正在重建后台浏览器。"));
+        return;
+    }
     navigatePending();
+}
+
+quintptr WecomBrowser::ensureNativeHost()
+{
+    // QWidget::winId() can retain its old value after Qt 5.12 handles a native
+    // title-bar Close. Recreate the QWindow chain, then use its current HWND.
+    if (!windowHandle()) (void)winId();
+    QList<QWindow *> windows;
+    for (auto *window = windowHandle(); window; window = window->parent()) windows.prepend(window);
+    for (auto *window : windows) window->create();
+    const auto id = windowHandle() ? windowHandle()->winId() : WId(0);
+    const auto host = reinterpret_cast<HWND>(id);
+    qInfo().noquote() << "[WecomBrowser] native-host browser=" << d->channel
+        << "hwnd=" << quintptr(host) << "valid=" << bool(IsWindow(host));
+    return IsWindow(host) ? quintptr(host) : 0;
 }
 
 void WecomBrowser::navigatePending()
@@ -149,12 +233,15 @@ void WecomBrowser::navigatePending()
     if (FAILED(hr)) {
         reportBrowserError(QStringLiteral("打开企业微信文档"), hr);
     } else {
+        d->navigatedUrl = d->pendingUrl;
         d->pendingUrl.clear();
     }
 }
 
 void WecomBrowser::reportBrowserError(const QString &stage, long result)
 {
+    qWarning().noquote() << "[WecomBrowser] error browser=" << d->channel << "stage=" << stage
+        << "hresult=" << QString::number(quint32(result), 16) << "generation=" << d->generation;
     if (isBrowserUnavailable(result)) {
         resetFailedBrowser(QStringLiteral("%1失败（0x%2）。企业微信浏览器状态已失效，请重新获取。")
             .arg(stage).arg(quint32(result), 8, 16, QChar('0')));
@@ -167,6 +254,7 @@ void WecomBrowser::resetFailedBrowser(const QString &message)
 {
     if (d->resetting) return;
     d->resetting = true;
+    qInfo().noquote() << "[WecomBrowser] reset browser=" << d->channel << "generation=" << d->generation;
     ++d->generation;
     cancelRequests();
     QTimer::singleShot(0, this, [this, message]() {
@@ -174,6 +262,8 @@ void WecomBrowser::resetFailedBrowser(const QString &message)
         d->cookies.Reset();
         d->web.Reset();
         d->controller.Reset();
+        d->host = nullptr;
+        d->navigatedUrl.clear();
         d->initializing = false;
         d->sessionReady = false;
         if (d->retryPendingNavigation && !d->pendingUrl.isEmpty()) {
@@ -224,6 +314,8 @@ void WecomBrowser::initialize()
         d->profileLock = std::move(lock);
     }
     d->initializing = true;
+    qInfo().noquote() << "[WecomBrowser] environment-create browser=" << d->channel
+        << "savedSession=" << hasSavedSession();
     QPointer<WecomBrowser> guard(this);
     const auto generation = d->generation;
     const auto folder = QDir::toNativeSeparators(profile).toStdWString();
@@ -236,7 +328,13 @@ void WecomBrowser::initialize()
                 guard->reportBrowserError(QStringLiteral("创建企业微信浏览器环境"), FAILED(result) ? result : E_FAIL);
                 return S_OK;
             }
-            const HRESULT controllerResult = environment->CreateCoreWebView2Controller(reinterpret_cast<HWND>(guard->winId()),
+            guard->d->host = reinterpret_cast<HWND>(guard->ensureNativeHost());
+            if (!guard->d->host) {
+                guard->d->initializing = false;
+                guard->reportBrowserError(QStringLiteral("重建企业微信窗口"), HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
+                return S_OK;
+            }
+            const HRESULT controllerResult = environment->CreateCoreWebView2Controller(guard->d->host,
                 Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
                 [guard, generation](HRESULT result, ICoreWebView2Controller *controller) -> HRESULT {
                     if (!guard || guard->d->generation != generation) { if (controller) controller->Close(); return S_OK; }
@@ -247,6 +345,7 @@ void WecomBrowser::initialize()
                         return S_OK;
                     }
                     state.controller = controller;
+                    qInfo().noquote() << "[WecomBrowser] controller-ready browser=" << state.channel << "generation=" << generation;
                     controller->get_CoreWebView2(&state.web);
                     if (!state.web) { emit guard->browserError(QStringLiteral("无法初始化登录页面。")); return S_OK; }
                     ComPtr<ICoreWebView2Settings> settings;
@@ -257,6 +356,14 @@ void WecomBrowser::initialize()
                         settings->put_IsStatusBarEnabled(FALSE);
                     }
                     EventRegistrationToken token{};
+                    state.web->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
+                        [guard, generation](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *args) -> HRESULT {
+                            if (!guard || guard->d->generation != generation) return S_OK;
+                            args->get_NavigationId(&guard->d->navigationId);
+                            qInfo().noquote() << "[WecomBrowser] navigation-start browser=" << guard->d->channel
+                                << "navigationId=" << guard->d->navigationId;
+                            return S_OK;
+                        }).Get(), &token);
                     state.web->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>(
                         [guard, generation](ICoreWebView2 *, ICoreWebView2ProcessFailedEventArgs *args) -> HRESULT {
                             if (!guard || guard->d->generation != generation) return S_OK;
@@ -272,11 +379,21 @@ void WecomBrowser::initialize()
                     state.web->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
                         [guard, generation](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
                             if (!guard || guard->d->generation != generation) return S_OK;
+                            UINT64 navigationId = 0; args->get_NavigationId(&navigationId);
+                            if (guard->d->navigationId && navigationId != guard->d->navigationId) {
+                                qInfo().noquote() << "[WecomBrowser] stale-navigation browser=" << guard->d->channel << "navigationId=" << navigationId;
+                                return S_OK;
+                            }
                             BOOL success = FALSE; args->get_IsSuccess(&success);
                             COREWEBVIEW2_WEB_ERROR_STATUS status{}; args->get_WebErrorStatus(&status);
+                            qInfo().noquote() << "[WecomBrowser] navigation-complete browser=" << guard->d->channel
+                                << "success=" << bool(success) << "webError=" << int(status) << "navigationId=" << navigationId;
                             if (!success && status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) return S_OK;
                             emit guard->navigationFinished(success != FALSE);
-                            if (!success && guard) emit guard->browserError(QStringLiteral("企业微信网页加载失败，请检查网络后重新扫码。"));
+                            if (!success && guard) {
+                                guard->d->navigatedUrl.clear();
+                                emit guard->browserError(QStringLiteral("企业微信网页加载失败，请检查网络及页面状态。"));
+                            }
                             return S_OK;
                         }).Get(), &token);
                     state.web->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
@@ -319,8 +436,10 @@ void WecomBrowser::initialize()
                     if (FAILED(state.web.As(&web2))) { emit guard->browserError(QStringLiteral("WebView2 Runtime 版本过低，请更新后重试。")); return S_OK; }
                     web2->get_CookieManager(&state.cookies);
                     web2->add_DOMContentLoaded(Callback<ICoreWebView2DOMContentLoadedEventHandler>(
-                        [guard, generation](ICoreWebView2 *, ICoreWebView2DOMContentLoadedEventArgs *) -> HRESULT {
-                            if (guard && guard->d->generation == generation) emit guard->documentDomLoaded();
+                        [guard, generation](ICoreWebView2 *, ICoreWebView2DOMContentLoadedEventArgs *args) -> HRESULT {
+                            UINT64 navigationId = 0; args->get_NavigationId(&navigationId);
+                            if (guard && guard->d->generation == generation
+                                && (!guard->d->navigationId || guard->d->navigationId == navigationId)) emit guard->documentDomLoaded();
                             return S_OK;
                         }).Get(), &token);
                     web2->add_WebResourceResponseReceived(Callback<ICoreWebView2WebResourceResponseReceivedEventHandler>(
@@ -329,9 +448,13 @@ void WecomBrowser::initialize()
                             ComPtr<ICoreWebView2WebResourceRequest> request; args->get_Request(&request);
                             LPWSTR uri = nullptr; request->get_Uri(&uri);
                             QUrl url(QString::fromWCharArray(uri ? uri : L"")); CoTaskMemFree(uri);
-                            if (!isDocumentOrigin(url) || url.path() != "/dop-api/opendoc") return S_OK;
+                            if (!isDocumentOrigin(url)) return S_OK;
                             ComPtr<ICoreWebView2WebResourceResponseView> response; args->get_Response(&response);
                             int status = 0; response->get_StatusCode(&status);
+                            if (status >= 400) qWarning().noquote() << "[WecomBrowser] http-error browser=" << guard->d->channel
+                                << "httpStatus=" << status << "documentApi=" << url.path().startsWith("/dop-api/");
+                            if (url.path() != "/dop-api/opendoc") return S_OK;
+                            qInfo().noquote() << "[WecomBrowser] opendoc-response browser=" << guard->d->channel << "httpStatus=" << status;
                             if (status != 200) return S_OK;
                             response->GetContent(Callback<ICoreWebView2WebResourceResponseViewGetContentCompletedHandler>(
                                 [guard, url, generation](HRESULT result, IStream *stream) -> HRESULT {
@@ -367,6 +490,8 @@ void WecomBrowser::restoreSession()
 {
     QJsonArray saved; QString error;
     const bool loaded = WecomSessionStore::load(QDir(d->profileDirectory).filePath("session.dat"), &saved, &error);
+    qInfo().noquote() << "[WecomSession] restore browser=" << d->channel << "fileExists=" << hasSavedSession()
+        << "loaded=" << loaded << "cookieCount=" << saved.size() << "error=" << !error.isEmpty();
     QPointer<WecomBrowser> guard(this);
     const auto generation = d->generation;
     auto done = std::make_shared<bool>(false);
@@ -386,6 +511,7 @@ void WecomBrowser::restoreSession()
         QSet<QString> keys;
         for (const auto &value : existing) keys.insert(cookieKey(value.toObject()));
         bool restored = true;
+        int imported = 0;
         for (const auto &value : saved) {
             const auto object = value.toObject();
             // Browser-managed cookies may be newer than our backup; only restore missing ones.
@@ -399,7 +525,10 @@ void WecomBrowser::restoreSession()
             if (SUCCEEDED(hr) && cookie) hr = cookie->put_SameSite(COREWEBVIEW2_COOKIE_SAME_SITE_KIND(object.value("sameSite").toInt()));
             if (SUCCEEDED(hr) && cookie) hr = guard->d->cookies->AddOrUpdateCookie(cookie.Get());
             if (FAILED(hr) || !cookie) restored = false;
+            else ++imported;
         }
+        qInfo().noquote() << "[WecomSession] restored browser=" << guard->d->channel
+            << "existingCount=" << existing.size() << "importedCount=" << imported << "success=" << restored;
         finish(restored ? QStringLiteral("已恢复本地登录记录，正在向企业微信验证是否有效。")
             : QStringLiteral("部分登录记录无法恢复，请在官方页面验证登录。"));
     });
@@ -407,23 +536,37 @@ void WecomBrowser::restoreSession()
 
 void WecomBrowser::saveSession(SessionReply reply)
 {
-    if (!d->cookies) { reply(QStringLiteral("无法保存本地登录记录，下次打开可能需要重新扫码。")); return; }
+    if (!d->cookies) {
+        qWarning().noquote() << "[WecomSession] save-unavailable browser=" << d->channel << "reason=no-cookie-manager";
+        reply(QStringLiteral("无法保存本地登录记录，下次打开可能需要重新扫码。")); return;
+    }
     QPointer<WecomBrowser> guard(this); auto done = std::make_shared<bool>(false);
     const auto generation = d->generation;
     auto finish = [guard, done, reply, generation](const QString &error) {
-        if (!guard || *done || guard->d->generation != generation) return;
+        if (!guard || *done) return;
         *done = true;
-        emit guard->sessionStatus(error.isEmpty() ? QStringLiteral("登录已加密保存，重开后可复用；有效期以企业微信验证结果为准。") : error);
-        if (guard) reply(error);
+        const QString outcome = guard->d->generation == generation ? error
+            : QStringLiteral("浏览器已重新连接，本次会话保存中断，请稍后重试。");
+        qInfo().noquote() << "[WecomSession] save-complete browser=" << guard->d->channel << "success=" << outcome.isEmpty();
+        emit guard->sessionStatus(outcome.isEmpty() ? QStringLiteral("登录记录已加密保存，可供其他文档复用；有效性以文档访问结果为准。") : outcome);
+        if (guard) reply(outcome);
     };
     QTimer::singleShot(10000, this, [finish]() { finish(QStringLiteral("保存登录超时，下次打开可能需要重新扫码。")); });
     readCookies(d->cookies.Get(), [guard, done, finish, generation](bool ok, const QJsonArray &cookies) {
-        if (!guard || *done || guard->d->generation != generation) return;
+        if (!guard || *done) return;
+        if (guard->d->generation != generation) { finish({}); return; }
         QString error;
+        qInfo().noquote() << "[WecomSession] enumerate browser=" << guard->d->channel << "success=" << ok << "cookieCount=" << cookies.size();
         if (!ok) error = QStringLiteral("无法保存本地登录记录，下次打开可能需要重新扫码。");
-        else {
-            WecomSessionStore::save(QDir(guard->d->profileDirectory).filePath("session.dat"), cookies, &error);
-            if (error.isEmpty() && cookies.isEmpty()) error = QStringLiteral("未获取到可保存的登录记录，下次打开可能需要重新扫码。");
+        else if (cookies.isEmpty()) {
+            // A login page or transient empty response must not erase the last backup.
+            error = QStringLiteral("尚未获取到登录记录，已保留原有备份；请完成扫码后再试。");
+        } else {
+            const auto digest = QCryptographicHash::hash(QJsonDocument(cookies).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256);
+            const bool changed = digest != guard->d->savedDigest || !guard->hasSavedSession();
+            if (changed && WecomSessionStore::save(QDir(guard->d->profileDirectory).filePath("session.dat"), cookies, &error))
+                guard->d->savedDigest = digest;
+            qInfo().noquote() << "[WecomSession] save browser=" << guard->d->channel << "cookieCount=" << cookies.size() << "changed=" << changed;
         }
         finish(error);
     });
@@ -493,9 +636,22 @@ void WecomBrowser::runDataRequest(const QJsonObject &request, Reply reply)
     if (!scriptFile.open(QIODevice::ReadOnly)) { reply({}, QStringLiteral("缺少企业微信文档适配器。")); return; }
     const QString script = QString::fromUtf8(scriptFile.readAll()) + "("
         + QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)) + ")";
+    const QPointer<WecomBrowser> guard(this);
+    const auto generation = d->generation;
+    const auto navigationId = d->navigationId;
+    const auto targetEpoch = d->targetEpoch;
     const HRESULT hr = d->web->ExecuteScript(script.toStdWString().c_str(),
-        Callback<ICoreWebView2ExecuteScriptCompletedHandler>([reply](HRESULT result, LPCWSTR json) -> HRESULT {
+        Callback<ICoreWebView2ExecuteScriptCompletedHandler>([guard, generation, navigationId, targetEpoch, reply](HRESULT result, LPCWSTR json) -> HRESULT {
             const auto data = QJsonDocument::fromJson(QString::fromWCharArray(json ? json : L"").toUtf8()).object();
+            if (guard && guard->d->generation == generation && guard->d->navigationId == navigationId
+                && guard->d->targetEpoch == targetEpoch
+                && guard->d->pendingUrl.isEmpty() && SUCCEEDED(result) && data.value("ok").toBool()
+                && guard->d->initialTarget.isEmpty()
+                && data.value("documentId").toString() == guard->d->navigatedUrl.path().section('/', -1)
+                && !data.value("sheetId").toString().isEmpty() && !data.value("viewId").toString().isEmpty()) {
+                guard->d->initialTarget = {{"documentId", data.value("documentId")},
+                    {"sheetId", data.value("sheetId")}, {"viewId", data.value("viewId")}};
+            }
             reply(data, FAILED(result) || data.isEmpty() ? QStringLiteral("编辑器接口响应异常。") : QString());
             return S_OK;
         }).Get());
@@ -511,8 +667,8 @@ void WecomBrowser::stop()
 }
 void WecomBrowser::syncBounds()
 {
-    if (!d->controller || d->resetting) return;
-    RECT bounds{}; GetClientRect(reinterpret_cast<HWND>(winId()), &bounds);
+    if (!d->controller || d->resetting || !d->host || !IsWindow(d->host)) return;
+    RECT bounds{}; if (!GetClientRect(d->host, &bounds)) return;
     d->controller->put_Bounds(bounds);
     d->controller->put_IsVisible(isVisible() || d->dataRendering ? TRUE : FALSE);
     d->controller->NotifyParentWindowPositionChanged();

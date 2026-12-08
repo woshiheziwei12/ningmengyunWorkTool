@@ -45,9 +45,10 @@ $link | .\LemonWorkToolCli.exe wecom editor open --url-stdin
 
 使用本人企微会话按 JSON 请求读取智能表格结构、分页读取记录或批量修改字段。写入后在独立页面重新读取核验。
 
-`wecom data --input REQUEST.json | --input -`
+`wecom data (--input REQUEST.json | --input -) [--pipe-only]`
 
 - `--input` UTF-8 JSON 文件或 -（标准输入）。包含 url、action（schema、read 或 write）和对应参数。
+- `--pipe-only` 仅连接运行中的桌面管道，跳过 CLI 图形界面初始化；工作台不在线时直接返回 TOOL_NOT_RUNNING。
 
 ```powershell
 .\LemonWorkToolCli.exe wecom data --input request.json

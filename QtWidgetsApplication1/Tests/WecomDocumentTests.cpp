@@ -2,6 +2,7 @@
 #include "Common/WecomBrowser.h"
 #include "Common/WecomDocumentReader.h"
 #include "Common/WecomSessionStore.h"
+#include "Common/WecomDataOperation.h"
 #include "wecomdocumentwidget.h"
 #include <QApplication>
 #include <QComboBox>
@@ -18,6 +19,8 @@
 #include <QTimer>
 #include <QTemporaryDir>
 #include <QUrlQuery>
+#include <QWindow>
+#include <QVBoxLayout>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -90,6 +93,124 @@ QJsonObject sessionCookie() {
     return {{"name", "LemonWecomPersistenceTest"}, {"value", "synthetic-secret-only-for-tests"},
         {"domain", "doc.weixin.qq.com"}, {"path", "/"}, {"expires", -1},
         {"secure", true}, {"httpOnly", true}, {"sameSite", 1}};
+}
+void dataSessionTests() {
+    class DataBrowser final : public WecomBrowser {
+    public:
+        QJsonObject response{{"ok", true}, {"revision", 8}};
+        QJsonObject probe{{"ok", true}, {"revision", 8}};
+        QJsonObject firstRead;
+        bool reusable = false;
+        int navigations = 0, writes = 0, probes = 0, reads = 0;
+        QString operationError, firstReadError;
+        SessionReply pendingSave;
+        void navigate(const QUrl &) override { ++navigations; emit documentDomLoaded(); }
+        QUrl reusableDocumentUrl(const QUrl &url) const override { return reusable ? url : QUrl(); }
+        void runDataRequest(const QJsonObject &request, Reply reply) override {
+            if (request.value("action") == "sync") { ++probes; reply(probe, {}); return; }
+            if (request.value("action") == "read" || request.value("action") == "schema") {
+                ++reads;
+                if (!firstReadError.isEmpty()) { const auto error = firstReadError; firstReadError.clear(); reply({}, error); return; }
+                if (!firstRead.isEmpty()) { const auto first = firstRead; firstRead = {}; reply(first, {}); return; }
+            }
+            if (request.value("action") == "write") ++writes;
+            reply(response, operationError);
+        }
+        void saveSession(SessionReply reply) override { pendingSave = std::move(reply); }
+    } browser;
+    const QJsonObject request{{"action", "schema"}, {"url", "https://doc.weixin.qq.com/smartsheet/sample"}};
+    QJsonObject result;
+    WecomData::run(&browser, request, [&](QJsonObject value) { result = value; });
+    require(result.isEmpty() && bool(browser.pendingSave), "smart-table success waits for session persistence");
+    auto save = std::move(browser.pendingSave); save({});
+    require(result.value("ok").toBool() && result.value("sessionSaved").toBool(), "successful smart-table read persists shared session");
+    result = {};
+    WecomData::run(&browser, request, [&](QJsonObject value) { result = value; });
+    save = std::move(browser.pendingSave); save("synthetic disk failure");
+    require(result.value("ok").toBool() && !result.value("sessionSaved").toBool()
+        && result.contains("sessionWarning"), "persistence failure does not turn successful operation into a retryable write failure");
+    result = {};
+    browser.response = {{"ok", false}, {"code", "access_denied"}, {"message", "denied"}};
+    WecomData::run(&browser, request, [&](QJsonObject value) { result = value; });
+    require(result.value("code") == QJsonValue("access_denied") && !browser.pendingSave, "permission denial neither requests login nor saves an unverified operation");
+    browser.reusable = true;
+    browser.response = {{"ok", true}, {"revision", 8}};
+    const int coldNavigations = browser.navigations;
+    result = {};
+    WecomData::run(&browser, request, [&](QJsonObject value) { result = value; });
+    save = std::move(browser.pendingSave); save({});
+    require(browser.navigations == coldNavigations && result.value("details").toObject().value("pageReused").toBool(),
+        "ready live page is reused without another navigation");
+    require(browser.probes == 0 && browser.reads == 4,
+        "warm read checks live readiness and reads data in one adapter call");
+    browser.firstRead = {{"ok", false}, {"code", "not_ready"}, {"stage", "view_mismatch"}};
+    WecomData::run(&browser, request, [&](QJsonObject value) { result = value; });
+    save = std::move(browser.pendingSave); save({});
+    require(browser.navigations == coldNavigations + 1 && !result.value("details").toObject().value("pageReused").toBool(),
+        "read readiness mismatch reloads before returning data");
+    const auto beforeRead = browser.reads;
+    auto readRequest = request; readRequest["action"] = "read";
+    result = {};
+    WecomData::run(&browser, readRequest, [&](QJsonObject value) { result = value; });
+    require(result.isEmpty() && bool(browser.pendingSave), "merged read still awaits durable session persistence");
+    QEventLoop saveDelay;
+    QTimer::singleShot(25, &saveDelay, &QEventLoop::quit); saveDelay.exec();
+    save = std::move(browser.pendingSave); save({});
+    require(browser.reads == beforeRead + 1 && browser.probes == 0, "record read also uses one checked adapter call");
+    const auto detail = result.value("details").toObject();
+    const auto times = detail.value("timings").toObject();
+    require(times.value("sessionSaveMs").toDouble() >= 10
+        && detail.value("elapsedMs").toDouble() >= detail.value("operationMs").toDouble() + times.value("sessionSaveMs").toDouble(),
+        "total timing includes delayed cookie persistence separately from data work");
+    require(times.contains("navigationMs") && times.contains("dataMs") && times.contains("waitMs")
+        && times.value("probeMs").toDouble() == 0, "phase timings expose loading, adapter and readiness costs");
+    for (const auto &code : {QStringLiteral("access_denied"), QStringLiteral("login_required")}) {
+        browser.response = {{"ok", false}, {"code", code}};
+        WecomData::run(&browser, readRequest, [&](QJsonObject value) { result = value; });
+        require(result.value("code") == code && browser.navigations == coldNavigations + 1 && !browser.pendingSave,
+            "explicit permission/login errors return without repeated navigation or cookie saving");
+    }
+    browser.response = {{"ok", true}, {"revision", 8}};
+    browser.firstReadError = "synthetic transport interruption";
+    WecomData::run(&browser, readRequest, [&](QJsonObject value) { result = value; });
+    save = std::move(browser.pendingSave); save({});
+    require(result.value("ok").toBool() && browser.navigations == coldNavigations + 2
+        && !result.value("details").toObject().value("pageReused").toBool(),
+        "failed read transport reloads once and then returns live data");
+    browser.probe = {{"ok", true}, {"revision", 8}};
+    browser.operationError = "synthetic response loss";
+    auto writeRequest = request;
+    writeRequest["action"] = "write";
+    writeRequest["changes"] = QJsonArray{QJsonObject{{"recordId", "r1"}, {"fieldId", "f1"}, {"text", "value"}}};
+    WecomData::run(&browser, writeRequest, [&](QJsonObject value) { result = value; });
+    require(result.value("code") == "write_state_unknown" && browser.writes == 1 && browser.navigations == coldNavigations + 2,
+        "reuse does not replay an ambiguous write or reload after submitting it");
+    auto matchRequest = request;
+    matchRequest["action"] = "read";
+    matchRequest["match"] = QJsonObject{{"fieldId", "number"}, {"text", "3801"}};
+    require(WecomData::validate(matchRequest).isEmpty(), "exact field match is accepted by the command protocol");
+    matchRequest["recordIds"] = QJsonArray{"r1"};
+    require(!WecomData::validate(matchRequest).isEmpty(), "record ID selection and field match cannot conflict");
+
+    const QUrl selected("https://doc.weixin.qq.com/smartsheet/sample?scode=test&tab=t1&viewId=v1");
+    const QUrl reordered("https://doc.weixin.qq.com/smartsheet/sample?viewId=v1&tab=t1&scode=test#position");
+    const QJsonObject initial{{"documentId","sample"},{"sheetId","t1"},{"viewId","v1"}};
+    require(!WecomBrowser::resolveReusableTarget(selected, reordered, {}).isEmpty(), "query order and fragments do not force navigation");
+    const QUrl implicit("https://doc.weixin.qq.com/smartsheet/sample?scode=test");
+    const auto resolved = WecomBrowser::resolveReusableTarget(implicit, implicit, initial);
+    require(QUrlQuery(resolved).queryItemValue("tab") == "t1" && QUrlQuery(resolved).queryItemValue("viewId") == "v1",
+        "default links reuse the initially resolved table/view rather than whichever view is currently active");
+    require(WecomBrowser::resolveReusableTarget(implicit, implicit, {}).isEmpty(), "unresolved default links must navigate");
+    require(WecomBrowser::resolveReusableTarget(selected, implicit, initial).isEmpty(), "removing explicit selectors must resolve site defaults afresh");
+    require(!WecomBrowser::resolveReusableTarget(implicit, selected, initial).isEmpty(), "explicit selector can reuse an initially default link after live validation");
+    for (const auto &other : {
+        "https://doc.weixin.qq.com/smartsheet/other?scode=test&tab=t1&viewId=v1",
+        "https://example.test/smartsheet/sample?scode=test&tab=t1&viewId=v1",
+        "https://doc.weixin.qq.com/smartsheet/sample?scode=changed&tab=t1&viewId=v1",
+        "https://doc.weixin.qq.com/smartsheet/sample?scode=test&tab=t1&tab=t2&viewId=v1",
+        "https://doc.weixin.qq.com/smartsheet/sample?scode=test&tab=t1&viewId="})
+        require(WecomBrowser::resolveReusableTarget(selected, QUrl(other), initial).isEmpty(),
+            "different document, origin, sharing parameters or ambiguous selectors cannot bypass navigation");
 }
 void sessionTests() {
     QTemporaryDir directory; require(directory.isValid(), "isolated session test directory");
@@ -364,6 +485,16 @@ void catalogTests()
         && first.entryForRead({}).selection == SheetSelection::FromDate,
         "renaming a binding preserves its selection and the legacy default");
     require(!first.save({QStringLiteral("重复表格"), other}, false, &error), "a duplicate ID needs confirmation");
+    const QUrl smart("https://doc.weixin.qq.com/smartsheet/s3_demo?scode=synthetic&tab=tab1&viewId=view1");
+    require(validateTableUrl(smart, &error) && !validateUrl(smart, &error)
+        && !validateTableUrl(QUrl("https://example.test/smartsheet/s3_demo"), &error),
+        "catalog accepts smart sheets without widening the ordinary snapshot protocol or host boundary");
+    require(first.save({QStringLiteral("智能表格"), smart, SheetSelection::All}, false, &error)
+        && first.load().isEmpty() && first.urlForId("s3_demo") == smart,
+        "smart sheet full sharing, tab and view link survives catalog reload");
+    require(!first.save({QStringLiteral("重复智能表格"), smart}, false, &error)
+        && first.documentList().value("documents").toArray().last().toObject().value("type") == "smartsheet",
+        "smart sheet IDs are deduplicated and typed in the automation list");
     const QString userPath = directory.filePath("user/WecomDocuments.json");
     WecomDocumentCatalog userCatalog(userPath);
     const QUrl userDocument("https://doc.weixin.qq.com/sheet/user_document");
@@ -428,6 +559,30 @@ void catalogWidgetTests()
     });
     manual->click();
     require(selector->count() == 2, "cancelled visit leaves saved choices alone");
+
+    const QUrl smart("https://doc.weixin.qq.com/smartsheet/s3_ui?scode=synthetic&tab=one&viewId=two");
+    QTimer::singleShot(0, &widget, [&]() {
+        auto *dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        require(dialog, "smart sheet save opens dialog");
+        dialog->findChild<QLineEdit*>("wecomDocumentNameInput")->setText(QStringLiteral("已保存的智能表格"));
+        dialog->findChild<QLineEdit*>("wecomDocumentLinkInput")->setText(smart.toString());
+        dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+        if (dialog->isVisible()) dialog->reject();
+    });
+    add->click();
+    require(selector->count() == 3 && selector->currentData().toUrl() == smart
+        && widget.findChild<QPushButton*>("btnWecomRead")->text() == QStringLiteral("打开智能表格"),
+        "saving smart sheet selects the editor action rather than ordinary snapshot reading");
+    WecomDocumentWidget smartReopened(nullptr, path);
+    require(smartReopened.findChild<QComboBox*>("wecomDocumentSelector")->findData(smart) >= 0,
+        "smart sheet binding is available after reopening the document page");
+    QJsonObject smartSnapshot;
+    widget.readForAssistant(QDate::currentDate(), "s3_ui", {}, [&](const QJsonObject &reply) { smartSnapshot = reply; });
+    require(smartSnapshot.value("error").toObject().value("code") == "unsupported_document_type",
+        "legacy snapshot API directs saved smart sheets to their correct interface");
+    selector->setCurrentIndex(0);
+    require(widget.findChild<QPushButton*>("btnWecomRead")->text() == QStringLiteral("获取最新数据"),
+        "switching back to ordinary table restores snapshot action");
 
     QFile brokenCatalog(path);
     require(brokenCatalog.open(QIODevice::WriteOnly | QIODevice::Truncate), "replace test catalog with malformed JSON");
@@ -494,14 +649,22 @@ int main(int argc,char **argv) {
     QApplication app(argc,argv);
     const auto arguments=app.arguments();
     const bool recoverySmoke = arguments.contains("--session-recovery-smoke");
-    if (arguments.contains("--session-smoke") || recoverySmoke) {
+    const bool closeSmoke = arguments.contains("--session-window-close-smoke");
+    if (arguments.contains("--session-smoke") || recoverySmoke || closeSmoke) {
+        app.setQuitOnLastWindowClosed(false);
         const QString profile = QCoreApplication::applicationDirPath()+"/session-smoke-"+QString::number(QDateTime::currentMSecsSinceEpoch());
         require(QDir().mkpath(profile), "create isolated WebView session profile");
         auto persistent=sessionCookie(); persistent["name"]="LemonWecomPersistentTest";
         persistent["expires"]=QDateTime::currentSecsSinceEpoch()+3600.0;
         const QJsonArray original{sessionCookie(), persistent}; QString error;
         require(WecomSessionStore::save(profile+"/session.dat",original,&error), "seed encrypted synthetic restart snapshot");
-        WecomBrowser browser(nullptr,profile);
+        QDialog host;
+        host.setAttribute(Qt::WA_ShowWithoutActivating);
+        host.move(-30000, -30000);
+        auto *layout = new QVBoxLayout(&host);
+        WecomBrowser browser(closeSmoke ? &host : nullptr,profile);
+        if (closeSmoke) { layout->addWidget(&browser); host.show(); }
+        bool nativeClosed = false;
         bool retrying = false;
         QObject::connect(&browser,&WecomBrowser::browserError,&app,[&](const QString &message) {
             if (!recoverySmoke || retrying) {
@@ -513,10 +676,18 @@ int main(int argc,char **argv) {
             QTimer::singleShot(0, &app, [&]() { browser.navigate(defaultUrl()); });
         });
         bool saving=false;
-        QObject::connect(&browser,&WecomBrowser::sessionStatus,&app,[&](const QString &){
+        QObject::connect(&browser,&WecomBrowser::sessionStatus,&app,[&](const QString &status){
             if (saving) return;
+            if (!status.startsWith(QStringLiteral("已恢复本地登录记录"))) return;
             // Verify actual WebView2 import/export without making a network request.
             browser.stop();
+            if (closeSmoke && !nativeClosed) {
+                nativeClosed = true;
+                require(host.windowHandle() && host.windowHandle()->close(), "native title-bar close accepted");
+                require(!host.windowHandle()->handle(), "native close destroys the host platform window");
+                QTimer::singleShot(0, &app, [&]() { browser.navigate(defaultUrl()); });
+                return;
+            }
             if (recoverySmoke && !retrying) {
                 fprintf(stdout, "READY: %s\n", profile.toUtf8().constData());
                 fflush(stdout);
@@ -544,7 +715,7 @@ int main(int argc,char **argv) {
         QTimer::singleShot(45000,&app,[&](){fprintf(stderr,"BROWSER: navigation timeout\n");app.exit(3);});
         browser.navigate(defaultUrl()); return app.exec();
     }
-    sessionTests(); standaloneReaderTests(); runTests(); latestSheetTests(); accountingProgressDateTests();
+    sessionTests(); dataSessionTests(); standaloneReaderTests(); runTests(); latestSheetTests(); accountingProgressDateTests();
     allSheetTests(); catalogTests(); catalogWidgetTests();
     runWecomLocalServerTests(arguments.contains("--client-script") ? arguments.value(arguments.indexOf("--client-script")+1) : QString());
     if (arguments.contains("--capture-dir")) captureTests(arguments.value(arguments.indexOf("--capture-dir")+1));

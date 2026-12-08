@@ -49,14 +49,14 @@ WecomDocumentCatalog::Entry WecomDocumentCatalog::entryForRead(const QString &do
 {
     const QString id = documentId.isEmpty() ? WecomDocument::documentId() : documentId;
     for (const auto &entry : m_entries) {
-        if (WecomDocument::documentIdFromUrl(entry.url) == id) return entry;
+        if (WecomDocument::tableIdFromUrl(entry.url) == id) return entry;
     }
     return documentId.isEmpty() ? defaultEntry() : Entry{};
 }
 
 WecomDocumentCatalog::Entry WecomDocumentCatalog::entryForUrl(const QUrl &url) const
 {
-    const auto id = WecomDocument::documentIdFromUrl(url);
+    const auto id = WecomDocument::tableIdFromUrl(url);
     if (id.isEmpty()) return {};
     auto entry = entryForRead(id == WecomDocument::documentId() ? QString() : id);
     if (entry.url.isEmpty()) entry.selection = WecomDocument::SheetSelection::All;
@@ -68,7 +68,8 @@ QJsonObject WecomDocumentCatalog::documentList() const
 {
     QJsonArray documents;
     for (const auto &entry : m_entries) {
-        QJsonObject item{{"id", WecomDocument::documentIdFromUrl(entry.url)}, {"name", entry.name}};
+        QJsonObject item{{"id", WecomDocument::tableIdFromUrl(entry.url)}, {"name", entry.name}};
+        if (WecomDocument::isSmartSheetUrl(entry.url)) item["type"] = "smartsheet";
         if (entry.selection != WecomDocument::SheetSelection::FromDate)
             item["sheetSelection"] = WecomDocument::sheetSelectionKey(entry.selection);
         documents.append(item);
@@ -116,7 +117,7 @@ bool WecomDocumentCatalog::readEntries(const QString &path, QVector<Entry> &entr
             *error = QStringLiteral("WecomDocuments.json 含不支持的工作表筛选方式。");
             return false;
         }
-        const auto id = WecomDocument::documentIdFromUrl(entry.url);
+        const auto id = WecomDocument::tableIdFromUrl(entry.url);
         if (entry.name.isEmpty() || id.isEmpty() || ids.contains(id)) {
             *error = QStringLiteral("WecomDocuments.json 含无效或重复的文档绑定。");
             return false;
@@ -130,7 +131,7 @@ bool WecomDocumentCatalog::readEntries(const QString &path, QVector<Entry> &entr
 
 bool WecomDocumentCatalog::save(const Entry &entry, bool replaceExisting, QString *error)
 {
-    const QString id = WecomDocument::documentIdFromUrl(entry.url);
+    const QString id = WecomDocument::tableIdFromUrl(entry.url);
     if (entry.name.trimmed().isEmpty() || id.isEmpty()) {
         *error = QStringLiteral("请填写表格名称和有效的企业微信表格链接。");
         return false;
@@ -153,7 +154,7 @@ bool WecomDocumentCatalog::saveAt(const QString &path, const Entry &entry, const
     QVector<Entry> entries;
     if (!readEntries(path, entries, error)) return false;
     auto saved = std::find_if(entries.begin(), entries.end(), [&id](const Entry &item) {
-        return WecomDocument::documentIdFromUrl(item.url) == id;
+        return WecomDocument::tableIdFromUrl(item.url) == id;
     });
     if (saved == entries.end()) {
         entries.append({entry.name.trimmed(), entry.url, entry.selection});

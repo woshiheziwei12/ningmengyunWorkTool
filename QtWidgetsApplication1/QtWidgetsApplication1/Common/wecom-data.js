@@ -1,23 +1,29 @@
 // Called inside the official editor with the signed-in member's permissions.
 (function documentRequest(request) {
-    const fail = (code, message) => ({ok: false, code, message});
+    const fail = (code, message, stage = code) => ({ok: false, code, message, stage});
     const url = new URL(request.url);
     const here = new URL(location.href);
+    // A missing editor alone does not prove that login has expired.
+    const loginPage = (here.hostname === 'doc.weixin.qq.com' && /^\/login(?:\/|$)/.test(here.pathname)) ||
+        (['open.weixin.qq.com', 'open.work.weixin.qq.com', 'login.work.weixin.qq.com'].includes(here.hostname) &&
+            /^\/(?:connect|wwopen|login|wework_admin\/ww_mt_qr_login)(?:\/|$)/.test(here.pathname));
+    if (here.protocol === 'https:' && loginPage)
+        return fail('login_required', '当前文档需要重新登录或完成验证，请点击扫码登录，完成后重试原请求。');
     if (here.origin !== url.origin || here.pathname !== url.pathname)
-        return fail("not_ready", "等待企业微信登录或打开目标文档。");
+        return fail("not_ready", "等待企业微信登录或打开目标文档。", "document_redirect");
     const editor = window.getEditorService?.()?.getActiveEditor?.();
     const table = editor?.getCurrentTable?.();
     const view = editor?.getCurrentView?.();
-    if (!table || !view) return fail("not_ready", "等待智能表格加载或确认访问权限。");
+    if (!table || !view) return fail("not_ready", "等待智能表格加载或确认访问权限。", "editor_unavailable");
     if ((url.searchParams.has("tab") && url.searchParams.get("tab") !== table.id) ||
         (url.searchParams.has("viewId") && url.searchParams.get("viewId") !== view.id))
-        return fail("not_ready", "指定页签或视图尚未就绪。");
+        return fail("not_ready", "指定页签或视图尚未就绪。", "view_mismatch");
     const app = window.ContainerApp;
     const network = app?.networkStatus;
     const online = typeof network?.isOnline === "function" ? network.isOnline() : network?.isOnline;
     const revision = app?.dataFlowController?.dataCenter?.getBaseVersion?.();
     if (online !== true || !Number.isSafeInteger(revision) || revision < (request.minRevision || 0))
-        return fail("not_ready", "等待企微协作通道连接并同步文档版本。");
+        return fail("not_ready", "等待企微协作通道连接并同步文档版本。", "sync_pending");
     const identity = {documentId: url.pathname.split("/").pop(), sheetId: table.id, viewId: view.id, revision};
     const success = data => ({ok: true, ...identity, ...data});
     if (request.action === "sync") return success({});
@@ -40,7 +46,20 @@
         const fieldIds = request.fieldIds || [];
         if (fieldIds.some(id => !fields.has(id))) return fail("unknown_field", "字段不存在或当前账号无法读取。");
         const start = request.offset || 0;
-        const selected = request.recordIds || ids.slice(start, start + (request.limit || 50));
+        let candidates = ids;
+        if (request.match) {
+            const {fieldId, text} = request.match;
+            const field = fields.get(fieldId);
+            if (!field) return fail('unknown_field', '匹配字段不存在或当前账号无法读取。');
+            candidates = [];
+            for (const id of ids) {
+                const error = recordError(id);
+                if (error) return error;
+                if (!can('canReadCell', id, fieldId)) return fail('access_denied', '当前账号没有匹配字段的读取权限。');
+                if (textOf(field, id) === text) candidates.push(id);
+            }
+        }
+        const selected = request.recordIds || candidates.slice(start, start + (request.limit || 50));
         const rows = [];
         for (const id of selected) {
             const error = recordError(id);
@@ -53,7 +72,7 @@
             }
             rows.push({recordId: id, values});
         }
-        return success({records: rows, nextOffset: !request.recordIds && start + rows.length < ids.length ? start + rows.length : null});
+        return success({records: rows, nextOffset: !request.recordIds && start + rows.length < candidates.length ? start + rows.length : null});
     }
     const changes = request.changes;
     const batch = Object.create(null);
@@ -64,6 +83,19 @@
         if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
         const keys = Object.keys(a);
         return keys.length === Object.keys(b).length && keys.every(k => Object.hasOwn(b, k) && equal(a[k], b[k]));
+    }
+    function normalizedText(value) {
+        if (!Array.isArray(value)) return value;
+        return value.map(run => {
+            if (!run || run.type !== 'text' || !run.format || typeof run.format !== 'object' || Array.isArray(run.format)) return run;
+            const normalized = {...run, format: {...run.format}};
+            // These four explicit false flags are the defaults observed in the
+            // server readback. Keep true styles, links and unknown metadata strict.
+            for (const key of ['bold', 'italic', 'strikeThrough', 'underline'])
+                if (normalized.format[key] === false) delete normalized.format[key];
+            if (Object.keys(normalized.format).length === 0) delete normalized.format;
+            return normalized;
+        });
     }
     for (const change of changes) {
         const {recordId, fieldId} = change;
@@ -77,7 +109,8 @@
         // Compare the JSON representation returned by read(). SDK rich-text objects can
         // include undefined properties which are absent from the public result.
         const current = JSON.parse(JSON.stringify(field.getCellValue(recordId) ?? null));
-        const same = isText ? textOf(field, recordId) === change.text : equal(current, value);
+        const same = isText ? textOf(field, recordId) === change.text : field.getType() === 1
+            ? equal(normalizedText(current), normalizedText(value)) : equal(current, value);
         if (request.action === "verify") {
             if (!same) return fail("verification_failed", "重新读取后，目标单元格与请求值不一致。");
             continue;

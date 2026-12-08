@@ -27,8 +27,23 @@
 #include <QTabWidget>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
+#include <QCloseEvent>
+#include <QTimer>
+#include <QDebug>
 
 namespace {
+// A native title-bar close must not destroy the HWND hosting a reusable WebView.
+// QDialog still emits finished/rejected; ignoring the native Close only prevents
+// QWindow::event from destroying its platform window after those signals.
+class SessionDialog final : public QDialog {
+public:
+    using QDialog::QDialog;
+protected:
+    void closeEvent(QCloseEvent *event) override {
+        QDialog::closeEvent(event);
+        event->ignore();
+    }
+};
 // Sparse model: empty worksheet rows stay in their original positions without allocating items.
 class SheetModel final : public QAbstractTableModel
 {
@@ -89,7 +104,6 @@ WecomDocumentWidget::WecomDocumentWidget(QWidget *parent, const QString &catalog
     documentControls->addWidget(m_addDocument);
     layout->addLayout(documentControls);
     const QString catalogError = m_catalog.load();
-    populateDocuments();
     auto *buttons = new QHBoxLayout;
     m_login = new QPushButton(QStringLiteral("扫码登录"), this); m_login->setObjectName("btnWecomLogin");
     m_read = new QPushButton(QStringLiteral("获取最新数据"), this); m_read->setObjectName("btnWecomRead");
@@ -101,7 +115,7 @@ WecomDocumentWidget::WecomDocumentWidget(QWidget *parent, const QString &catalog
     m_status->setObjectName("wecomReadStatus"); m_status->setWordWrap(true); m_status->setTextFormat(Qt::PlainText); layout->addWidget(m_status);
     m_tabs = new QTabWidget(this); m_tabs->setObjectName("wecomSheetTabs"); m_tabs->setMinimumHeight(360); layout->addWidget(m_tabs, 1);
 
-    m_loginDialog = new QDialog(this); m_loginDialog->setWindowTitle(QStringLiteral("企业微信文档 · 扫码登录"));
+    m_loginDialog = new SessionDialog(this); m_loginDialog->setWindowTitle(QStringLiteral("企业微信文档 · 扫码登录"));
     m_loginDialog->setWindowModality(Qt::WindowModal); m_loginDialog->resize(1000, 720);
     auto *loginLayout = new QVBoxLayout(m_loginDialog);
     m_browserHelp = new QLabel(QStringLiteral("请在企业微信官方页面完成扫码。识别到目标文档后窗口会自动关闭。"), m_loginDialog);
@@ -120,10 +134,18 @@ WecomDocumentWidget::WecomDocumentWidget(QWidget *parent, const QString &catalog
     connect(m_loginDialog, &QDialog::finished, this, [this]() {
         if (!m_editing) return;
         m_editing = false;
+        qInfo() << "[WecomEditor] closed; saving shared session";
+        saveEditorSession();
         setProperty("sessionBusyWecomEditor", false);
         m_loginDialog->setWindowTitle(QStringLiteral("企业微信文档 · 扫码登录"));
         m_browserHelp->setText(QStringLiteral("请在企业微信官方页面完成扫码。识别到目标文档后窗口会自动关闭。"));
     });
+    auto *sessionTimer = new QTimer(this);
+    sessionTimer->setInterval(5000);
+    connect(sessionTimer, &QTimer::timeout, this, [this]() {
+        if (m_editing && !m_sessionSaving) saveEditorSession();
+    });
+    sessionTimer->start();
     connect(m_browser, &WecomBrowser::browserError, this, [this](const QString &message) {
         if (m_editing) m_browserHelp->setText(message);
     });
@@ -167,11 +189,16 @@ WecomDocumentWidget::WecomDocumentWidget(QWidget *parent, const QString &catalog
         if (m_assistantReply) finishAssistant(WecomLocalServer::success(snapshot.toJson()));
     });
     connect(m_login, &QPushButton::clicked, this, [this]() {
+        if (m_sessionSaving) { m_status->setText(QStringLiteral("正在保存登录记录，请稍候。")); return; }
+        if (!m_loginTarget.isEmpty()) { openEditor(m_loginTarget); return; }
+        if (WecomDocument::isSmartSheetUrl(selectedDocumentUrl())) { openEditor(selectedDocumentUrl()); return; }
         m_showReadInPage = true;
         clearResults();
         m_reader->signIn(selectedDocument());
     });
     connect(m_read, &QPushButton::clicked, this, [this]() {
+        if (m_sessionSaving) { m_status->setText(QStringLiteral("正在保存登录记录，请稍候。")); return; }
+        if (WecomDocument::isSmartSheetUrl(selectedDocumentUrl())) { openEditor(selectedDocumentUrl()); return; }
         m_showReadInPage = true;
         clearResults();
         m_reader->read(selectedDocument());
@@ -182,22 +209,53 @@ WecomDocumentWidget::WecomDocumentWidget(QWidget *parent, const QString &catalog
     connect(m_addDocument, &QPushButton::clicked, this, [this]() { openDocumentDialog(true); });
     connect(m_documents, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
         clearResults();
-        m_status->setText(selectedDocument().selection == WecomDocument::SheetSelection::LatestDate
-            ? QStringLiteral("获取数据时只读取页签日期最新的一页。")
-            : QStringLiteral("已切换表格，请获取最新数据。"));
+        updateSelectedDocumentActions();
     });
+    populateDocuments();
+    if (!catalogError.isEmpty()) m_status->setText(catalogError);
+}
+
+void WecomDocumentWidget::updateSelectedDocumentActions()
+{
+    m_loginTarget = QUrl();
+    const bool smart = WecomDocument::isSmartSheetUrl(selectedDocumentUrl());
+    m_read->setText(smart ? QStringLiteral("打开智能表格") : QStringLiteral("获取最新数据"));
+    m_status->setText(smart ? QStringLiteral("已选择智能表格，可直接打开查看和编辑。")
+        : selectedDocument().selection == WecomDocument::SheetSelection::LatestDate
+            ? QStringLiteral("获取数据时只读取页签日期最新的一页。")
+            : QStringLiteral("已选择表格，请获取最新数据。"));
 }
 void WecomDocumentWidget::openEditor(const QUrl &url)
 {
+    if (m_sessionSaving) { m_status->setText(QStringLiteral("正在保存登录记录，请稍候。")); return; }
     m_reader->forgetOpenPage();
     m_editing = true;
+    m_loginTarget = url;
     setProperty("sessionBusyWecomEditor", true);
     m_loginDialog->setWindowTitle(QStringLiteral("企业微信文档 · 在线读写"));
-    m_browserHelp->setText(QStringLiteral("在下方官方页面查看或编辑。关闭前请确认页面已完成保存。"));
+    m_browserHelp->setText(QStringLiteral("在官方页面完成扫码或验证，登录记录会自动保存并供其他文档复用。关闭前请确认文档已保存。"));
     m_loginDialog->show();
     m_loginDialog->raise();
     m_loginDialog->activateWindow();
     m_browser->navigate(url);
+}
+
+void WecomDocumentWidget::saveEditorSession()
+{
+    if (m_sessionSaving) { m_saveAgain = true; return; }
+    m_sessionSaving = true;
+    setProperty("sessionBusyWecomSave", true);
+    const QPointer<WecomDocumentWidget> guard(this);
+    m_browser->saveSession([guard](const QString &error) {
+        if (!guard) return;
+        guard->m_sessionSaving = false;
+        guard->setProperty("sessionBusyWecomSave", false);
+        qInfo() << "[WecomEditor] session-save success=" << error.isEmpty();
+        if (guard->m_saveAgain) {
+            guard->m_saveAgain = false;
+            guard->saveEditorSession();
+        }
+    });
 }
 
 void WecomDocumentWidget::handleEditorRequest(const QJsonObject &request, WecomLocalServer::Reply reply)
@@ -206,7 +264,7 @@ void WecomDocumentWidget::handleEditorRequest(const QJsonObject &request, WecomL
         reply(WecomLocalServer::error("unsupported_version", QStringLiteral("接口版本不匹配。"))); return;
     }
     const auto action = request.value("action").toString();
-    if (m_reader->isBusy() || m_dataBusy || m_editing || QApplication::activeModalWidget()) {
+    if (m_reader->isBusy() || m_dataBusy || m_editing || m_sessionSaving || QApplication::activeModalWidget()) {
         reply(WecomLocalServer::error("busy", QStringLiteral("请等待其他文档操作完成或关闭在线编辑窗口。"))); return;
     }
     if (action == "open" && request.size() == 3) {
@@ -221,6 +279,7 @@ void WecomDocumentWidget::handleEditorRequest(const QJsonObject &request, WecomL
         reply(WecomLocalServer::error("invalid_request", QStringLiteral("无效的文档数据请求。"))); return;
     }
     m_reader->forgetOpenPage();
+    m_loginTarget = QUrl(request.value("request").toObject().value("url").toString());
     m_dataBusy = true;
     setProperty("sessionBusyWecomData", true);
     // Block navigation while a hidden request owns the shared browser.
@@ -233,7 +292,11 @@ void WecomDocumentWidget::handleEditorRequest(const QJsonObject &request, WecomL
             guard->setEnabled(true);
         }
         if (result.take("ok").toBool()) reply(WecomLocalServer::success(result));
-        else reply(LocalToolServer::error(result.value("code").toString(), result.value("message").toString(), result.value("details").toObject()));
+        else {
+            const auto message = result.value("message").toString();
+            if (guard) guard->m_assistantStatus->setText(message);
+            reply(LocalToolServer::error(result.value("code").toString(), message, result.value("details").toObject()));
+        }
     });
 }
 WecomDocumentWidget::~WecomDocumentWidget()
@@ -258,7 +321,7 @@ QJsonObject WecomDocumentWidget::assistantDocuments() const
 void WecomDocumentWidget::readForAssistant(const QDate &fromDate, const QString &documentId, const QUrl &url,
                                           WecomLocalServer::Reply reply)
 {
-    if (m_reader->isBusy() || m_assistantReply || m_editing || m_dataBusy) {
+    if (m_reader->isBusy() || m_assistantReply || m_editing || m_dataBusy || m_sessionSaving) {
         reply(WecomLocalServer::error("busy", QStringLiteral("工具正在登录或读取文档，请等待完成后重试。"))); return;
     }
     auto catalog = m_catalog;
@@ -272,6 +335,10 @@ void WecomDocumentWidget::readForAssistant(const QDate &fromDate, const QString 
         : (url.isEmpty() ? catalog.entryForRead(documentId) : catalog.entryForUrl(url));
     if (document.url.isEmpty()) {
         reply(WecomLocalServer::error("document_not_found", QStringLiteral("当前表格清单中没有此文档。")));
+        return;
+    }
+    if (WecomDocument::isSmartSheetUrl(document.url)) {
+        reply(WecomLocalServer::error("unsupported_document_type", QStringLiteral("智能表格请使用 wecom data 读取，或在工作台打开智能表格。")));
         return;
     }
     m_assistantReply = std::move(reply);
@@ -289,6 +356,7 @@ void WecomDocumentWidget::populateDocuments(const QUrl &selected)
     for (const auto &entry : m_catalog.entries()) m_documents->addItem(entry.name, entry.url);
     const int index = m_documents->findData(selected);
     if (index >= 0) m_documents->setCurrentIndex(index);
+    updateSelectedDocumentActions();
 }
 
 QUrl WecomDocumentWidget::selectedDocumentUrl() const
@@ -310,7 +378,7 @@ void WecomDocumentWidget::openDocumentDialog(bool saveToCatalog)
     auto *form = new QFormLayout;
     auto *urlEditor = new QLineEdit(&dialog);
     urlEditor->setObjectName("wecomDocumentLinkInput");
-    urlEditor->setPlaceholderText(saveToCatalog ? QStringLiteral("粘贴企业微信在线表格链接") : QStringLiteral("粘贴企业微信文档链接"));
+    urlEditor->setPlaceholderText(saveToCatalog ? QStringLiteral("粘贴企业微信普通表格或智能表格链接") : QStringLiteral("粘贴企业微信文档链接"));
     auto *nameEditor = new QLineEdit(&dialog);
     nameEditor->setObjectName("wecomDocumentNameInput");
     if (saveToCatalog) {
@@ -341,12 +409,12 @@ void WecomDocumentWidget::openDocumentDialog(bool saveToCatalog)
         url = QUrl(urlEditor->text().trimmed(), QUrl::StrictMode);
         QString error;
         if (!saveToCatalog && WecomDocument::isEditorUrl(url)) { dialog.accept(); return; }
-        if (WecomDocument::validateUrl(url, &error) && saveToCatalog) {
+        if (WecomDocument::validateTableUrl(url, &error) && saveToCatalog) {
             const QString name = nameEditor->text().trimmed();
             if (name.isEmpty()) {
                 error = QStringLiteral("请填写表格名称。");
             } else {
-                const bool replace = !m_catalog.urlForId(WecomDocument::documentIdFromUrl(url)).isEmpty();
+                const bool replace = !m_catalog.urlForId(WecomDocument::tableIdFromUrl(url)).isEmpty();
                 if (replace && QMessageBox::question(&dialog, QStringLiteral("更新表格绑定"),
                     QStringLiteral("这张表格已在列表中。要更新它的名称和链接吗？"),
                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
@@ -364,7 +432,9 @@ void WecomDocumentWidget::openDocumentDialog(bool saveToCatalog)
     if (saveToCatalog) {
         populateDocuments(url);
         clearResults();
-        m_status->setText(QStringLiteral("已保存表格，可以获取最新数据。"));
+        m_status->setText(WecomDocument::isSmartSheetUrl(url)
+            ? QStringLiteral("已保存智能表格，可以打开查看和编辑。")
+            : QStringLiteral("已保存表格，可以获取最新数据。"));
     } else if (WecomDocument::documentIdFromUrl(url).isEmpty()) {
         openEditor(url);
     } else {

@@ -4,12 +4,32 @@
 
 ## AI 按记录和字段读写智能表格
 
+默认共用一份 WebView2 会话和加密登录备份，不按文档链接拆分 Cookie。「在线读写」打开期间每五秒尝试保存一次，关闭时再保存；智能表格读取或写入核验成功后也会保存，保存失败通过 `sessionSaved=false`、`sessionWarning` 提示，不把已成功的写入误报为失败。空 Cookie 结果不会覆盖原备份。扫码窗口关闭后保留浏览器宿主，原生窗口意外销毁时后台重建。
+
+同一文档连续请求可复用已加载页面，链接参数顺序和 `#` 片段变化不再触发重新加载。首次打开时省略的 `tab`、`viewId` 会记住实际解析出的目标，后续复用仍检查该目标；删除原来明确指定的选择参数、变更分享参数或无法确定默认目标时重新导航。文档、视图、在线状态和最低协作版本始终在实时编辑器中检查，不返回历史 JSON 缓存。
+
+复用页面的 `read`、`schema` 在一次适配器调用中完成检查和查询。页面不就绪或只读调用异常时重新加载一次，再进入正常等待流程；明确的登录失效、无权限和字段错误直接返回。写入保留独立的只读探测，提交后不因响应不明而重放写入，并使用独立页面核验。响应中的 `details.pageReused` 标识操作页面是否复用。文本的四个默认 `false` 格式标志不再造成误报，真实格式及内容差异继续严格检查。
+
+`details.elapsedMs` 是包含登录态保存的操作总耗时，`operationMs` 是保存前的耗时。`details.timings` 以毫秒累计各阶段：`navigationMs`（导航至首次可尝试读取，包括浏览器初始化）、`probeMs`（写入前探测）、`dataMs`（读取或提交调用）、`waitMs`（就绪/权限等待）、`syncMs`（写后同步）、`verificationMs`（独立核验的加载、调用与等待）、`sessionSaveMs`（Cookie 检查和保存）。未执行的阶段为零；调度和日志等少量开销可能使阶段之和略小于总耗时。日志中的 `[WecomData] timings` 使用同一 `traceId` 输出这些值，不记录 Cookie 或单元格内容。成功结果仍等待会话保存完成，保存失败通过 `sessionWarning` 提示。
+
+AI 已连接运行中的工作台时，建议使用 `LemonWorkToolCli.exe wecom data --input request.json --pipe-only`，或将请求从标准输入传入。此模式使用轻量的命令行应用连接命名管道，跳过 CLI 图形界面初始化；工作台不在线时直接返回 `TOOL_NOT_RUNNING`，不启动独立浏览器。省略 `--pipe-only` 保留原有桌面优先、离线独立读取流程。两种模式使用相同 JSON 请求、权限检查和写后核验。
+
+CLI JSON 顶层 `timings` 提供 `startupMs`（进入 main 后的初始化）、`commandMs`、`totalMs`，收到管道响应时另有 `pipeConnectMs`、`pipeSendMs`、`pipeWaitMs`、`pipeDecodeMs`、`pipeRoundTripMs`。`pipeWaitMs` 包含桌面服务端处理和返回数据，不能当作纯传输开销。`totalMs` 不含系统创建进程、装载 EXE/DLL 和最终输出/退出时间；测量 AI 调用端到端速度仍应在调用方记录墙钟耗时。使用长期运行的调用方直接发送 v1 JSON 管道请求，可以进一步省掉每次启动 CLI 的开销。
+
+确认跳转到官方登录页时返回 `LOGIN_REQUIRED`，可点击「扫码登录」回到最近访问的文档，完成验证后重试原请求。仅未加载出编辑器不视为登录失效；无权限、页签不匹配和同步未完成分别保留对应错误或等待阶段。当前尚未用该特殊文档的抓包验证所有登录页形态。
+
+### 诊断日志
+
+运行目录的 `log/worktool_*.log` 使用 `[WecomData]`、`[WecomBrowser]`、`[WecomSession]`、`[WecomEditor]`、`[WecomRead]` 标记。智能表格返回的 `details.traceId` 可关联请求、浏览器实例、文档 ID、页签/视图、状态变化、耗时和最终错误；浏览器日志包含原生窗口有效性、重建、页面导航、HTTP 错误及会话保存恢复的数量和结果。等待阶段包括 `document_redirect`、`editor_unavailable`、`view_mismatch`、`sync_pending`。
+
+日志不记录 Cookie 值、分享码、完整请求链接、二维码参数、文档正文或写入值。抓包对照时保留操作时间和 `traceId` 即可定位本地阶段；分享抓包前去除 Cookie、授权头和分享凭据。
+
 `LemonWorkToolCli.exe wecom data --input request.json` 接收一个 UTF-8 JSON 对象，也可以通过 `--input -` 从标准输入传入。每次显式传目标文档的完整分享链接。`tab` 和 `viewId` 会定位并核对实际页签及视图。工作台在线时通过当前 Windows 用户的命名管道处理，工作台退出后由 CLI 自行加载已登录的文档会话。
 
 | action | 请求内容 | 结果 |
 | --- | --- | --- |
 | `schema` | `url` | 文档标题、实际子表和视图 ID、可读字段 ID、名称和类型 |
-| `read` | `url`、`fieldIds`，以及 `recordIds` 或分页参数 `offset`、`limit` | 记录 ID、指定字段的显示文本及原生值、`nextOffset`。省略字段时只返回记录 ID |
+| `read` | `url`、`fieldIds`，以及 `recordIds` 或分页参数 `offset`、`limit`；可用 `match` 精确匹配字段文本 | 记录 ID、指定字段的显示文本及原生值、`nextOffset`。省略字段时只返回记录 ID |
 | `write` | `url`、`changes` 数组，每项指定 `recordId` 和 `fieldId` | 一批最多 1000 个单元格。全部通过权限、类型和可选原值检查后提交，另开同一账号的文档页面读回每个目标值 |
 
 ```json
@@ -23,6 +43,8 @@
 ```
 
 同一张表的字段 ID 可以复用。AI 首次调用 `schema` 后，用 `read` 定位记录，再把本次修改放进一个 `changes` 数组。一次请求只需打开一次目标文档和一次独立核验页面，同一行的多个字段也会一起提交。
+
+查找问题编号并读取反馈可以合并为一次 `read`：传 `"match":{"fieldId":"<问题编号字段ID>","text":"3801"}`，并在 `fieldIds` 中列出需要的字段。匹配仅遍历当前视图中已加载且有读取权限的记录；多条匹配会全部分页返回，不自动选第一条。`offset`、`limit` 针对匹配结果分页，`match` 不能与 `recordIds` 同时使用。
 
 每次成功响应包含当前协作版本 `revision`，后续请求可传 `minRevision` 等待官方页面同步到该版本。文本字段用 `text`，其他字段用符合字段类型的原生 `value`。传 `"value": null` 可清除单元格，`"text": ""` 写入空文本。可将之前读取到的 `value` 放入 `expected`，其中 `null` 表示原值为空。原值检查发生在提交前，协同编辑期间仍可能有并发修改。成功写入返回 `verified: true`、核验的单元格数和实际变更数。多条记录按记录提交。如某条被拒绝，`PARTIAL_WRITE` 的 `details.submittedRecordIds` 给出已提交的记录。遇到 `PARTIAL_WRITE`、`WRITE_STATE_UNKNOWN` 或 `VERIFICATION_FAILED` 时，按原记录和字段 ID 重新读取后再决定是否重试。视图外、尚未加载或无权限的记录会返回对应错误。
 
@@ -39,6 +61,8 @@
 快照支持 `https://doc.weixin.qq.com/sheet/<文档 ID>` 格式的企业微信表格。读取权限取决于当前扫码的企业微信账号。
 
 ## 表格清单与分发
+
+「添加到列表」同时支持普通在线表格 `/sheet/…` 和智能表格 `/smartsheet/…`，保留完整分享链接及 `tab`、`viewId` 参数。保存后可从下拉框选择；智能表格对应「打开智能表格」进入官方编辑器，普通表格继续使用「获取最新数据」。自动化清单中的智能表格标记 `type=smartsheet`，结构化读取仍使用 `wecom data`。
 
 项目中的 `QtWidgetsApplication1/WecomDocuments.json` 是初始清单，构建时复制到 EXE 旁，保留已有的运行目录清单。运行时先查 EXE 旁的文件，缺失时查 `%LOCALAPPDATA%/LemonCloud/LemonWorkTool/WecomDocuments.json`。两处都没有时显示内置的运营支持组项目进度表。已有清单损坏或无法读取时显示错误提示。
 

@@ -17,9 +17,15 @@ public:
     ~WecomBrowser() override;
     // GUI and standalone CLI share the current Windows user's WebView2 profile.
     static QString defaultProfileDirectory();
+    QString diagnosticId() const;
     virtual void navigate(const QUrl &url);
+    // Returns a target with resolved table/view, or an empty URL when navigation is needed.
+    // Every operation must still check the live editor, permissions and collaboration state.
+    virtual QUrl reusableDocumentUrl(const QUrl &url) const;
+    static QUrl resolveReusableTarget(const QUrl &navigation, const QUrl &requested,
+        const QJsonObject &initialTarget);
     // Runs a fixed editor operation against this exact document and requested tab/view.
-    void runDataRequest(const QJsonObject &request, Reply reply);
+    virtual void runDataRequest(const QJsonObject &request, Reply reply);
     WecomBrowser *createVerificationBrowser();
     void setDataRendering(bool enabled);
     virtual void get(const QUrl &url, Reply reply);
@@ -41,6 +47,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> d;
     void initialize();
+    quintptr ensureNativeHost();
     void navigatePending();
     void reportBrowserError(const QString &stage, long result);
     // Releases the failed controller outside the WebView2 event callback.
