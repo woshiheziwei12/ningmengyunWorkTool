@@ -56,16 +56,28 @@ QJsonObject metadata() {
         {"collab_client_vars", QJsonObject{{"padId", "pad"}, {"rev", 7},
         {"header", QJsonArray{QJsonObject{{"d", sheets}}}}}}}}};
 }
-QByteArray samplePayload(int unknownType = 0) {
+// Protocol codes for formula cells and cached text results in the synthetic sheet.
+constexpr int FormulaCellType = 5;
+constexpr int FormulaTextResultType = 1;
+// The default cache points to the second string in the sample pool.
+struct FormulaFixture {
+    int cellIndex = 0;
+    QByteArray cachedResult = integer(1, FormulaTextResultType) + bytes(3, integer(1, 1));
+};
+// Builds a sheet fixture with a configurable first cell and formula cache.
+QByteArray samplePayload(int firstCellType = 4, const FormulaFixture &formula = {}) {
     const auto run = bytes(3, string("review")) + bytes(7, bytes(11, string("https://example.test/review")));
-    const auto pool = bytes(1, string("heading")) + bytes(2, bytes(3, run)) + bytes(3, number(46307)) + bytes(3, number(20260818));
+    const auto pool = bytes(1, string("heading")) + bytes(1, string("cached formula result"))
+        + bytes(2, bytes(3, run)) + bytes(3, number(46307)) + bytes(3, number(20260818))
+        + bytes(4, bytes(1, formula.cachedResult));
     const auto style = bytes(1, bytes(7, integer(1, 300))) + bytes(2, bytes(3, string("yyyy-mm-dd;@")));
-    const auto batch = bytes(4, style) + bytes(5, pool) + cell(0, 0, unknownType ? unknownType : 4, 0)
+    const auto batch = bytes(4, style) + bytes(5, pool) + cell(0, 0, firstCellType, formula.cellIndex)
         + cell(3, 3, 6, 0) + cell(3, 8, 2, 129, true) + cell(5, 1, 2, 130) + cell(8, 0, 2, 128);
     return bytes(1, integer(1, 1) + bytes(5, integer(1, 18) + bytes(19, batch)));
 }
-QJsonObject response(const QString &id = "10-15", int unknownType = 0) {
-    auto compressed = qCompress(samplePayload(unknownType), 9).mid(4).toBase64();
+// Wraps the sheet fixture in the snapshot response consumed by parseSheet.
+QJsonObject response(const QString &id = "10-15", int firstCellType = 4, const FormulaFixture &formula = {}) {
+    auto compressed = qCompress(samplePayload(firstCellType, formula), 9).mid(4).toBase64();
     return {{"retcode", 0}, {"data", QJsonObject{{"rev", 7}, {"padSubId", id}, {"async_open_done", true},
         {"startrow", 0}, {"endrow", -1}, {"initialAttributedText", QJsonObject{{"text", QJsonArray{QJsonObject{
         {"max_row", 10}, {"max_col", 10}, {"related_sheet", QString::fromLatin1(compressed)}}}}}}}}};
@@ -308,7 +320,33 @@ void runTests() {
     require(sheet.cells[3].text=="20260818", "ordinary number not interpreted as date");
     require(sheet.cells[4].text=="128", "inline number boundary");
     require(!parseSheet(response("wrong"), &sheet, &error), "wrong worksheet rejected");
-    require(!parseSheet(response("10-15",5), &sheet, &error), "unknown formula fails explicitly");
+    require(!parseSheet(response("10-15",99), &sheet, &error)
+        && error.contains(QStringLiteral("第 1 行、第 1 列的单元格类型")) && error.contains("99"),
+        "unknown type fails with its coordinates and type code");
+    const FormulaFixture unknownResult{0, integer(1, 99)};
+    require(!parseSheet(response("10-15", FormulaCellType, unknownResult), &sheet, &error)
+        && error.contains(QStringLiteral("第 1 行、第 1 列的公式结果类型")) && error.contains("99"),
+        "unknown formula result reports its coordinates and result type code");
+    const auto textResultType = integer(1, FormulaTextResultType);
+    const FormulaFixture invalidFormulaIndex{1};
+    const FormulaFixture missingTextReference{0, textResultType};
+    const FormulaFixture invalidReferenceWireType{0, textResultType + integer(3, 1)};
+    const FormulaFixture invalidTextIndex{0, textResultType + bytes(3, integer(1, 2))};
+    for (const auto &corruptFormula : {invalidFormulaIndex, missingTextReference, invalidReferenceWireType, invalidTextIndex}) {
+        require(!parseSheet(response("10-15", FormulaCellType, corruptFormula), &sheet, &error)
+            && error.contains(QStringLiteral("数据不完整")), "damaged formula reference is rejected");
+    }
+    require(parseSheet(response("10-15", FormulaCellType), &sheet, &error) && sheet.loaded && sheet.cells.size() == 5,
+        "cached text formula and ordinary values load together");
+    require(sheet.cells.first().isFormula && sheet.cells.first().text == "cached formula result"
+        && !sheet.cells.first().rawNumber.isDouble(), "formula text comes from the server's string pool");
+    Snapshot formulaSnapshot;
+    formulaSnapshot.sheets = {sheet};
+    const auto formulaCells = formulaSnapshot.toJson().value("sheets").toArray().first().toObject().value("cells").toArray();
+    const auto formulaCell = formulaCells.first().toObject();
+    require(formulaCell.value("isFormula").toBool() && formulaCell.value("text") == QJsonValue("cached formula result"),
+        "snapshot exports cached formula text");
+    require(!formulaCells.at(1).toObject().contains("isFormula"), "ordinary cells retain their original snapshot fields");
     auto incomplete=response(); auto data=incomplete["data"].toObject(); data["async_open_done"]=false; incomplete["data"]=data;
     require(parseSheet(incomplete,&sheet,&error), "normal synchronous response may have async_done false");
     incomplete["retcode"]=200156;

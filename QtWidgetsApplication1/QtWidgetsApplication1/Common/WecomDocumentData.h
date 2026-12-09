@@ -19,6 +19,7 @@ struct Cell {
     QStringList links;
     QJsonValue rawNumber;
     QString numberFormat;
+    bool isFormula = false; // The cell shows the value already calculated by WeCom.
 };
 struct Sheet {
     QString id;
@@ -45,6 +46,7 @@ struct Snapshot {
     QVector<Sheet> sheets;
     bool cancelled = false;
     SheetSelection selection = SheetSelection::FromDate;
+    // Serializes the shared GUI and CLI snapshot, including cached formula values.
     QJsonObject toJson() const;
 };
 QString documentId();
