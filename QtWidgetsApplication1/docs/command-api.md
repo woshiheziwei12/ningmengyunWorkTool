@@ -256,6 +256,8 @@ AI 可直接调用 `wecom data --input request.json`，也可以把同一份 UTF
 
 手动访问支持 `wecom read --url` 和 `wecom read --url-stdin`。把完整分享链接作为参数，或通过标准输入提供。用链接中的文档 ID 查找已有配置，新文档会返回 `sheetSelection=all` 并按原顺序读取全部页签。手动读取只获取数据，保存到列表由桌面操作完成。`--from-date` 用于文档本身的日期范围策略。
 
+普通表格里的文本型公式与桌面显示一致。`sheets[].cells[].text` 返回企业微信已经计算的文本，`isFormula: true` 表示该值来自公式。遇到未支持的类型时，`sheets[].error` 会指出相关单元格的位置。
+
 ```powershell
 $link = Read-Host '粘贴完整企业微信表格链接'
 $link | .\LemonWorkToolCli.exe wecom read --url-stdin
