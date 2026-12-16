@@ -8,12 +8,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <stdexcept>
 
 namespace {
 constexpr int MaxDecodedBytes = 64 * 1024 * 1024;
 constexpr int MaxCells = 500000;
+// Formula cells point to an entry in the batch formula pool.
+constexpr quint64 FormulaCellType = 5;
+constexpr int FormulaPoolField = 4;
+// The formula result has its own type enum. Text results point back to the string pool.
+constexpr quint64 FormulaTextResultType = 1;
 struct ProtocolError {};
+struct UnsupportedCell { quint64 type; quint64 row; quint64 column; bool formulaResult = false; };
 struct Field { int number = 0; int wire = 0; quint64 integer = 0; QByteArray bytes; };
 using Message = QVector<Field>;
 quint64 varint(const QByteArray &bytes, int &position)
@@ -116,6 +121,7 @@ WecomDocument::Cell richCell(const QByteArray &bytes)
     if (!hasRun) result.text = wrappedString(bytesAt(rich, 1));
     return result;
 }
+// Resolves the batch's shared values and appends the cells at their original coordinates.
 void parseBatch(const QByteArray &bytes, WecomDocument::Sheet *sheet)
 {
     const auto batch = decode(bytes);
@@ -123,7 +129,7 @@ void parseBatch(const QByteArray &bytes, WecomDocument::Sheet *sheet)
     QVector<QString> strings;
     QVector<WecomDocument::Cell> rich;
     QVector<double> numbers;
-    QVector<QByteArray> styles, formats;
+    QVector<QByteArray> formulas, styles, formats;
     for (const auto &entry : decode(bytesAt(batch, 4))) {
         if (entry.number == 1 && entry.wire == 2) styles.append(entry.bytes);
         if (entry.number == 2 && entry.wire == 2) formats.append(entry.bytes);
@@ -141,7 +147,7 @@ void parseBatch(const QByteArray &bytes, WecomDocument::Sheet *sheet)
             }
             if (!std::isfinite(number)) throw ProtocolError();
             numbers.append(number);
-        }
+        } else if (entry.number == FormulaPoolField) formulas.append(entry.bytes);
     }
     for (const auto &entry : batch) if (entry.number == 6 && entry.wire == 2) {
         const auto coordinate = decode(entry.bytes);
@@ -153,9 +159,23 @@ void parseBatch(const QByteArray &bytes, WecomDocument::Sheet *sheet)
         const auto value = decode(bytesAt(data, 2));
         const quint64 index = integerAt(value, 1);
         WecomDocument::Cell cell;
-        if (kind == 4) {
-            if (index >= quint64(strings.size())) throw ProtocolError();
-            cell.text = strings[int(index)];
+        if (kind == 4 || kind == FormulaCellType) {
+            quint64 textIndex = index;
+            if (kind == FormulaCellType) {
+                if (index >= quint64(formulas.size())) throw ProtocolError();
+                const auto cached = decode(bytesAt(decode(formulas[int(index)]), 1));
+                const auto resultType = integerAt(cached, 1);
+                if (resultType != FormulaTextResultType)
+                    throw UnsupportedCell{resultType, row, column, true};
+                const auto textReference = std::find_if(cached.begin(), cached.end(), [](const Field &field) {
+                    return field.number == 3;
+                });
+                if (textReference == cached.end() || textReference->wire != 2) throw ProtocolError();
+                textIndex = integerAt(decode(textReference->bytes), 1);
+                cell.isFormula = true;
+            }
+            if (textIndex >= quint64(strings.size())) throw ProtocolError();
+            cell.text = strings[int(textIndex)];
         } else if (kind == 6) {
             if (index >= quint64(rich.size())) throw ProtocolError();
             cell = rich[int(index)];
@@ -190,8 +210,7 @@ void parseBatch(const QByteArray &bytes, WecomDocument::Sheet *sheet)
                 }
             }
         } else {
-            // Never silently export a formula/date/error using an unverified type mapping.
-            throw std::runtime_error("unsupported-cell-type");
+            throw UnsupportedCell{kind, row, column};
         }
         cell.row = int(row); cell.column = int(column);
         if (sheet->cells.size() >= MaxCells) throw ProtocolError();
@@ -422,8 +441,10 @@ bool parseSheet(const QJsonObject &response, Sheet *sheet, QString *error)
         for (int i = 1; i < parsed.cells.size(); ++i)
             if (parsed.cells[i].row == parsed.cells[i-1].row && parsed.cells[i].column == parsed.cells[i-1].column)
                 return fail(QStringLiteral("响应包含重复单元格，无法确认完整快照，请重新获取。"));
-    } catch (const std::runtime_error &) {
-        return fail(QStringLiteral("工作表含尚未支持的单元格类型（公式、日期或其他类型），未导出以免丢失内容。"));
+    } catch (const UnsupportedCell &cell) {
+        const QString category = cell.formulaResult ? QStringLiteral("公式结果类型") : QStringLiteral("单元格类型");
+        return fail(QStringLiteral("第 %1 行、第 %2 列的%3尚不支持（类型 %4），未导出该工作表。")
+            .arg(cell.row + 1).arg(cell.column + 1).arg(category).arg(cell.type));
     } catch (const ProtocolError &) {
         return fail(QStringLiteral("工作表数据不完整、格式已变更或超过读取上限，未导出。"));
     }
@@ -439,6 +460,7 @@ QJsonObject Snapshot::toJson() const
             QJsonArray links; for (const auto &link : cell.links) links.append(link);
             QJsonObject item{{"row", cell.row}, {"column", cell.column}, {"text", cell.text}, {"links", links}};
             if (cell.rawNumber.isDouble()) { item.insert("rawNumber", cell.rawNumber); item.insert("numberFormat", cell.numberFormat); }
+            if (cell.isFormula) item.insert("isFormula", true);
             cells.append(item);
         }
         complete = complete && sheet.loaded;
