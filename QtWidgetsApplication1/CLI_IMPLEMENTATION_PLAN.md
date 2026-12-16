@@ -27,7 +27,7 @@
 | 备份下载账套 | `accountsets backup` | 已实现于 `BackupAccountSetWidget` |
 | 修复账套 | `repair run` | 已实现主体逻辑，仍绑 UI |
 | 修改账套启用日期 | `repair set-start-date` | 已包含于修复流程，需要拆出 |
-| 截取账套特定年份数据 | `extract-year run` | GUI 入口存在，功能待实现 |
+| 截取账套特定年份数据 | `extract-year run` | GUI 入口已移除，命令待实现 |
 | 科目编码冲突处理 | `subject-conflict resolve` | GUI 入口存在，修复流程已有部分逻辑 |
 | 兄弟科目名称重复处理 | `sibling-name-dedupe run` | 修复流程已有部分逻辑，独立入口待实现 |
 | 解析 JSON 查询数据 | `json-query query` | 已实现于 `JsonQueryWidget` |
@@ -936,7 +936,7 @@ LemonWorkToolCli.exe sibling-name-dedupe run --input D:\data\AccountSet.json --o
 
 #### `extract-year run`
 
-对应 GUI 待实现入口。
+该命令仍在规划中，桌面端已移除占位入口。
 
 ```powershell
 LemonWorkToolCli.exe extract-year run --input D:\data\AccountSet.json --year 2024 --out D:\out

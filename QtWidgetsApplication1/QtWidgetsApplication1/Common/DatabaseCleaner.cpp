@@ -7,6 +7,7 @@
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QSysInfo>
 #include <QUuid>
 #include <QVariant>
 #include <algorithm>
@@ -85,12 +86,18 @@ public:
         result.error = m_error;
         if (!result.error.isEmpty()) return result;
         QSqlQuery query(m_db);
-        if (!query.exec("SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ServerName')), IS_SRVROLEMEMBER('sysadmin')") || !query.next()) {
+        if (!query.exec("SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ServerName')), IS_SRVROLEMEMBER('sysadmin'),"
+                        "CONVERT(nvarchar(128),SERVERPROPERTY('ComputerNamePhysicalNetBIOS')),"
+                        "CONVERT(nvarchar(128),SERVERPROPERTY('InstanceName'))") || !query.next()) {
             result.error = redact(query.lastError().text());
             if (result.error.isEmpty()) result.error = QString::fromUtf8(u8"无法读取服务器身份。");
             return result;
         }
         result.server = query.value(0).toString();
+        if (m_target == Target::Local && !matchesLocalInstance(m_localInstance, query.value(2).toString(), query.value(3).toString())) {
+            result.error = QStringLiteral("实际主机或实例名与本地目标不符，已拒绝操作。");
+            return result;
+        }
         if (query.value(1).toInt() != 1) {
             result.error = QString::fromUtf8(u8"当前内置连接没有 sysadmin 权限，无法完整枚举并清理实例数据库。");
             return result;
@@ -171,6 +178,17 @@ QString dropSql(const Database& database)
         "RAISERROR(N'%s',16,1,@message);\n"
         "END CATCH;")
         .arg(identity, singleDrop, directDrop, literal("ALTER DATABASE " + quoted + " SET "));
+}
+bool matchesLocalInstance(const QString& endpoint, const QString& host, const QString& instance)
+{
+    // A client alias can redirect even a syntactically local server name.
+    return LocalSqlInstances::isLocalEndpoint(endpoint) && !host.isEmpty()
+        && host.compare(QSysInfo::machineHostName().section('.', 0, 0), Qt::CaseInsensitive) == 0
+        && instance.compare(endpoint.mid(2), Qt::CaseInsensitive) == 0;
+}
+std::unique_ptr<Session> openLocalSession(const QString& endpoint)
+{
+    return std::make_unique<SqlSession>(Target::Local, endpoint);
 }
 Catalog inspect(Target target, const QString& localInstance) { SqlSession session(target, localInstance); return session.read(); }
 Result removeSelected(const Catalog& confirmed, const Cancel& cancel, const Progress& progress)

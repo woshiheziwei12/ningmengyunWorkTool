@@ -70,7 +70,8 @@ int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
     try {
-        check(app.arguments().size() == 2, "usage: SudaSuperDataTests sample.SDB");
+        check(app.arguments().size() == 2 || app.arguments().size() == 3,
+            "usage: SudaSuperDataTests pro-v1.SDB [standard-v2.SDB]");
         const QString source = app.arguments().at(1);
         const auto original = read(source);
         QTemporaryDir temporary;
@@ -99,7 +100,7 @@ int main(int argc, char** argv)
         failure(original.left(31), "truncated wrapper");
         auto bad = original; put(bad, 33, 0xffffffffu); failure(bad, "invalid string length");
         bad = original; bad[40] = 'x'; failure(bad, "missing string terminator");
-        bad = original; bad[31] = 2; failure(bad, "unknown wrapper version");
+        bad = original; bad[31] = 3; failure(bad, "unknown wrapper version");
         failure(original.left(original.size()-1), "truncated CAB");
         failure(original + "extra", "trailing bytes");
         bad = original; bad[9000] = char(quint8(bad.at(9000)) ^ 128); failure(bad, "corrupted MSZIP block");
@@ -120,6 +121,27 @@ int main(int argc, char** argv)
         result = SudaBackupUnpacker::unpack(input.toStdWString(), target.toStdWString());
         check(result.success && read(target) == "TAPEcontent", "generated stored CAB and Unicode paths");
         QFile::remove(target);
+        auto standard = superData("TAPEcontent");
+        put(standard, 31, 2, 2);
+        standard.insert(33, QByteArray(4, '\0'));
+        put(standard, 33, 10);
+        write(input, standard);
+        result = SudaBackupUnpacker::unpack(input.toStdWString(), target.toStdWString());
+        check(result.success && result.product == "103" && result.accountCode == "01"
+            && result.accountName == "test account" && read(target) == "TAPEcontent",
+            "standard v2 metadata and CAB payload");
+        QFile::remove(target);
+        failure(standard.left(36), "truncated v2 header field");
+        bad = standard; put(bad, 37, 4097); failure(bad, "invalid v2 product length");
+        failure(standard.left(standard.size() - 1), "truncated v2 CAB");
+        if (app.arguments().size() == 3) {
+            result = SudaBackupUnpacker::unpack(app.arguments().at(2).toStdWString(), target.toStdWString());
+            check(result.success && result.outputBytes == 58673664 && result.product == "37402"
+                && result.accountCode == "2026" && !result.accountName.empty(), "real standard v2 sample");
+            check(sha(read(target)) == "7a5565001ae80654d14e726d1e12d866dc2e0b5675f157f0dd88fa2294c57845",
+                "standard v2 matches independent Windows expand SHA-256");
+            QFile::remove(target);
+        }
         QByteArray content("TAPE"); quint32 state=42;
         for (int i=0; i<400000; ++i) { state=state*1664525u+1013904223u; content+=char(state>>24); }
         write(input, legacy(content));

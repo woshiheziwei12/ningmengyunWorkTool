@@ -2,21 +2,17 @@
 #include "BakBackupRestorer.h"
 #include "InspurBackupRestorer.h"
 #include "KisProBackupRestorer.h"
-#include "SudaBackupUnpacker.h"
 #include "TPlusBackupRestorer.h"
 #include "U8BackupRestorer.h"
 #include "XinZhongDaBackupRestorer.h"
+#include "JinsuiBackupRestorer.h"
 #include "logger.h"
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QJsonObject>
-#include <QRegularExpression>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
-#include <QTemporaryDir>
 #include <QUuid>
+#include <QVariant>
 #include <algorithm>
 
 namespace {
@@ -29,6 +25,8 @@ struct SudaPicker
 };
 
 const SudaPicker SudaPickers[] = {
+    {"suda-3000", {}, {}},
+    {"suda-5000", "%SDAccset", "SELECT NAME,CORPNAME FROM %1.dbo.ACCSET"},
     {"suda-3000-pro", "%CWACCSET|%SDAccset", "SELECT ACCSETNAME,CORPNAME FROM %1.dbo.ACCSET"},
     {"suda-3000-std", "%CWACCSET|%SDAccset", "SELECT NAME,CORPNAME FROM %1.dbo.ACCSET WHERE NOT EXISTS "
         "(SELECT 1 FROM %1.INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='dbo' AND TABLE_NAME='ACCSET' AND COLUMN_NAME='ACCSETNAME')"},
@@ -112,48 +110,31 @@ void readRegisteredBackup(PlatformBackupCatalog &catalog, const T3SqlConnection 
     };
 }
 
-// Copies a 速达 archive into owned staging for the existing BAK engine.
+// Explicit legacy platforms can still restore a control backup itself.
 void readSuda(PlatformBackupCatalog &catalog, const T3SqlConnection &connection,
               const QString &source, const QString &staging, const SudaPicker &picker)
 {
-    if (!QFileInfo(source).isFile()) {
-        catalog.error = QStringLiteral("请选择一个速达备份文件。");
-        return;
-    }
-    if (!QDir().mkpath(staging)) {
-        catalog.error = QStringLiteral("无法创建速达备份暂存目录。");
-        return;
-    }
-    const auto temporary = std::make_shared<QTemporaryDir>(QDir(staging).filePath("SudaCli-XXXXXX"));
-    if (!temporary->isValid()) {
-        catalog.error = temporary->errorString();
-        return;
-    }
-    const QString unpacked = temporary->filePath("SDBackup.bak");
-    const auto batch = [&]() {
-        QFile input(source);
-        if (QFileInfo(source).suffix().compare("bak", Qt::CaseInsensitive) == 0
-            && input.open(QIODevice::ReadOnly) && BakBackupRestorer::isSupportedHeader(input.peek(8)))
-            return BakBackupRestorer::read({connection}, source, staging, {}, &AppLogger::operation);
-        const auto result = SudaBackupUnpacker::unpack(QDir::toNativeSeparators(source).toStdWString(),
-            QDir::toNativeSeparators(unpacked).toStdWString());
-        if (result.success) return BakBackupRestorer::read({connection}, unpacked, staging, {}, &AppLogger::operation);
-        BakBackupBatch failed;
-        failed.error = QString::fromUtf8(result.error.c_str());
-        return failed;
-    }();
+    const auto batch = BakBackupRestorer::readSuda({connection}, source, staging, {}, &AppLogger::operation);
+    const auto autoRegister = [picker](const BakBackupEntry& entry) {
+        return picker.platform == "suda-3000" || picker.platform == "suda-5000" || ((picker.platform == "suda-3000-pro" || picker.platform == "suda-3000-std" || picker.platform == "suda-5000-pro")
+            && !matchesPickerName(picker, entry.analysis.sets.value(0).databaseName));
+    };
     catalog.error = batch.error;
     for (int index = 0; index < batch.entries.size(); ++index) {
         const auto &entry = batch.entries.at(index);
         auto row = describe(entry.analysis.sets.value(0), index + 1);
         row["restorable"] = BakBackupRestorer::isRestorable(entry);
         row["error"] = entry.analysis.error;
-        row["databaseNamePattern"] = picker.databasePattern;
-        if (!matchesPickerName(picker, row.value("database").toString())) row.remove("recommendedDatabase");
+        if (autoRegister(entry)) row["automaticEdition"] = true;
+        else {
+            row["databaseNamePattern"] = picker.databasePattern;
+            if (!matchesPickerName(picker, row.value("database").toString())) row.remove("recommendedDatabase");
+        }
         catalog.entries.append(row);
     }
-    catalog.restore = [batch, temporary, staging, connection, picker](int row, const QString &database) {
-        if (!matchesPickerName(picker, database))
+    catalog.restore = [batch, staging, connection, picker, autoRegister](int row, const QString &database) {
+        const bool automatic = autoRegister(batch.entries.at(row));
+        if (!automatic && !matchesPickerName(picker, database))
             return restoreError(QStringLiteral("目标库名不符合该速达版本的账套筛选规则（%1）。").arg(picker.databasePattern));
         BakBackupBatch selected;
         selected.entries.append(batch.entries.at(row));
@@ -162,7 +143,8 @@ void readSuda(PlatformBackupCatalog &catalog, const T3SqlConnection &connection,
         if (!validated.error.isEmpty() || !backup.analysis.success)
             return restoreError(validated.error.isEmpty() ? backup.analysis.error : validated.error);
         return BakBackupRestorer::restore(connection, validated, {{0, database}}, backup.analysis.server.dataDirectory,
-            backup.analysis.server.logDirectory, {}, &AppLogger::operation);
+            backup.analysis.server.logDirectory, {}, &AppLogger::operation, automatic,
+            picker.platform == "suda-5000" || picker.platform == "suda-5000-pro");
     };
 }
 
@@ -211,9 +193,14 @@ QString pickerQuery(const QString &platform, const QString &database)
     if (platform == "inspur")
         return QStringLiteral("SELECT LTRIM(RTRIM(gsdbztxx_owner))+','+gsdbztxx_base,gsdbztxx_ztmc "
             "FROM cwmaster.dbo.gsdbztxx WHERE gsdbztxx_base=%1").arg(key);
+    if (platform == "qiyou3e")
+        return QStringLiteral("SELECT Sjkmc+'||'+Ztmc,Ztmc FROM CF3E_Admin.dbo.Zt_Gl WHERE Sjkmc=%1").arg(key);
     if (platform == "xinzhongda")
         return QStringLiteral("SELECT dwdm,dwmc FROM PUBDATA.dbo.unit WHERE dwdm=%1")
             .arg(T3BackupRestorer::quoteLiteral(database.mid(4, database.size() - 8)));
+    if (platform == "jinsui")
+        return QStringLiteral("SELECT ZHTH+','+ND,ZHTMCH FROM %1.dbo.ZW_ZHT ORDER BY ND")
+            .arg(T3BackupRestorer::quoteIdentifier(database));
     return {};
 }
 
@@ -233,7 +220,7 @@ public:
 
 bool PlatformBackupRestore::supports(const QString &platform)
 {
-    return QStringList{"t3", "u8", "tplus", "kis-pro", "inspur", "xinzhongda"}.contains(platform) || sudaPicker(platform);
+    return QStringList{"t3", "u8", "tplus", "kis-pro", "inspur", "xinzhongda", "jinsui", "qiyou3e"}.contains(platform) || sudaPicker(platform);
 }
 
 PlatformBackupCatalog PlatformBackupRestore::inspect(const QString &platform, const QString &source,
@@ -248,6 +235,42 @@ PlatformBackupCatalog PlatformBackupRestore::inspect(const QString &platform, co
     else if (platform == "kis-pro") readRegisteredBackup<KisProBackupRestorer>(catalog, connection, source, staging);
     else if (platform == "inspur") readRegisteredBackup<InspurBackupRestorer>(catalog, connection, source, staging);
     else if (platform == "xinzhongda") readXinZhongDa(catalog, connection, source);
+    else if (platform == "qiyou3e") {
+        const auto batch = BakBackupRestorer::readQiyou({connection}, source, staging, {}, &AppLogger::operation);
+        catalog.error = batch.error;
+        for (const auto& entry : batch.entries) {
+            auto row = describe(entry.analysis.sets.value(0), catalog.entries.size() + 1);
+            row["file"] = entry.qiyouFileName;
+            row["controlDatabase"] = "CF3E_Admin";
+            row["restorable"] = entry.analysis.success && BakBackupRestorer::isRestorable(entry);
+            row["error"] = entry.analysis.error;
+            catalog.entries.append(row);
+        }
+        catalog.restore = [batch, staging, connection](int index, const QString& database) {
+            auto selected = batch;
+            selected.entries = {batch.entries.at(index)};
+            const auto validated = BakBackupRestorer::validateTarget(selected, connection, staging, {}, &AppLogger::operation);
+            if (!validated.error.isEmpty()) return restoreError(validated.error);
+            return BakBackupRestorer::restore(connection, validated, {{0, database}},
+                validated.targetInfo.dataDirectory, validated.targetInfo.logDirectory, {}, &AppLogger::operation);
+        };
+    }
+    else if (platform == "jinsui") {
+        const auto analysis = JinsuiBackupRestorer::analyze(source);
+        catalog.error = analysis.error;
+        if (analysis.success) {
+            catalog.entries.append(QJsonObject{{"set", 1}, {"restorable", true},
+                {"recommendedDatabase", JinsuiBackupRestorer::recommendedDatabase(analysis)},
+                {"accountName", analysis.accountName}, {"accountCode", analysis.accountCode},
+                {"years", QJsonArray::fromStringList(analysis.years)}, {"tables", analysis.tables.size()},
+                {"rows", double(analysis.rowCount)}, {"sourceVersion", analysis.version},
+                {"recoveryMode", "data-reconstruction"},
+                {"warning", QStringLiteral("按数据重建表，不含原软件索引、约束、存储过程及空表；不保证可在原软件直接打开。")}});
+            catalog.restore = [analysis, connection](int, const QString& database) {
+                return JinsuiBackupRestorer::restore(connection, analysis, database, {}, &AppLogger::operation);
+            };
+        }
+    }
     else if (const auto *picker = sudaPicker(platform)) readSuda(catalog, connection, source, staging, *picker);
     return catalog;
 }

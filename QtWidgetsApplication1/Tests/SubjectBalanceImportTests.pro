@@ -4,7 +4,8 @@ CONFIG -= app_bundle debug
 TEMPLATE = app
 TARGET = SubjectBalanceImportTests
 INCLUDEPATH += ../QtWidgetsApplication1
-SOURCES += SubjectBalanceImportTests.cpp \
+SOURCES += ../QtWidgetsApplication1/WorkspaceArt.cpp \
+    SubjectBalanceImportTests.cpp \
     ../QtWidgetsApplication1/Common/subjectbalanceimport.cpp \
     ../QtWidgetsApplication1/subjectbalanceimportwidget.cpp \
     ../QtWidgetsApplication1/lemoncofighelper.cpp \

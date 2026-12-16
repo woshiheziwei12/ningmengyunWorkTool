@@ -1,4 +1,4 @@
-﻿#include "Common/SqlBackupCompatibility.h"
+#include "Common/SqlBackupCompatibility.h"
 #include "Common/LocalSqlInstances.h"
 #include "Common/T3BackupRestorer.h"
 #include "Common/RemoteFileTransfer.h"
@@ -90,6 +90,10 @@ private slots:
         QCOMPARE(T3BackupRestorer::resolveSource(dir.path(),&error),source);
         const QString manifest=write(dir,"UF2KAct.Lst","test");
         QCOMPARE(T3BackupRestorer::resolveSource(manifest,&error),source);
+        for (const QString& name : {QStringLiteral("UfErpYer.Lst"), QStringLiteral("UfErpAct.Lst")}) {
+            const QString t6Manifest = write(dir, name, "[BackRetInfo]");
+            QCOMPARE(T3BackupRestorer::resolveSource(t6Manifest, &error), source);
+        }
         const QString decoded=T3BackupRestorer::prepareFile(source,dir.path(),&error);
         QVERIFY2(!decoded.isEmpty(),qPrintable(error));QFile file(decoded);QVERIFY(file.open(QIODevice::ReadOnly));QCOMPARE(file.readAll(),content);file.close();QVERIFY(QFile::remove(decoded));
         const QString raw=write(dir,"raw.bak",content);
@@ -155,7 +159,7 @@ private slots:
         QVERIFY(sql.contains("N'001'"));QVERIFY(sql.contains("账套''s"));QVERIFY(sql.contains("2026"));
         for(const QString& name:QStringList{"custom_2026","UFDATA_1_2026","UFDATA_001_2025","UFSystem"})
         {auto bad=item;bad.targetDatabase=name;QVERIFY(!T3BackupRestorer::validateCollectionSelections({bad}).isEmpty());}
-        auto bad=item;bad.tradeKind.clear();QVERIFY(T3BackupRestorer::registerAccountSql(bad).isEmpty());
+        auto bad=item;bad.tradeKind.clear();QVERIFY(T3BackupRestorer::registerAccountSql(bad).contains("N''"));
         bad=item;bad.accountName="  ";QVERIFY(T3BackupRestorer::registerAccountSql(bad).isEmpty());
         auto earlier=item;earlier.backup.position=2;earlier.backup.databaseName="UFDATA_212_2025";earlier.targetDatabase="UFDATA_001_2025";
         QVERIFY(T3BackupRestorer::validateCollectionSelections({item,earlier}).isEmpty());
@@ -323,10 +327,11 @@ private slots:
         QVERIFY(execute(T3BackupRestorer::controlSchemaSql("UFDATA_989_2026")));
         const QString accountName=QString::fromUtf8(u8"自动提取测试's"),trade=QString::fromUtf8(u8"2013年小企业会计准则");
         QVERIFY(execute("INSERT INTO dbo.UA_Account VALUES('989',"+T3BackupRestorer::quoteLiteral(accountName)+",2026,"+T3BackupRestorer::quoteLiteral(trade)+"); USE master;"));
-        const QString backup=QDir(server.backupDirectory).filePath(m_prefix+".bak");
+        const QString staging=qEnvironmentVariable("T3_TEST_STAGING",server.backupDirectory);
+        const QString backup=QDir(staging).filePath(m_prefix+".bak");
         QVERIFY(!QFile::exists(backup));
         QVERIFY(execute("BACKUP DATABASE [UFDATA_989_2026] TO DISK="+T3BackupRestorer::quoteLiteral(QDir::toNativeSeparators(backup))));
-        auto analysis=T3BackupRestorer::analyze(m_options,backup,server.backupDirectory);
+        auto analysis=T3BackupRestorer::analyze(m_options,backup,staging);
         QFile::remove(backup);
         QVERIFY2(analysis.success,qPrintable(analysis.error));QCOMPARE(analysis.sets.size(),1);
         T3RestoreSelection selection{analysis.sets.first(),"UFDATA_988_2026"};
@@ -349,7 +354,7 @@ private slots:
         QVERIFY(execute("SELECT * INTO dbo.UA_Account_Ex FROM UFDATA_989_2026.dbo.UA_Account; DELETE FROM UFDATA_989_2026.dbo.UA_Account; USE master;"));
         QVERIFY(execute("BACKUP DATABASE [UFDATA_989_2025] TO DISK="+T3BackupRestorer::quoteLiteral(QDir::toNativeSeparators(backup))));
         QVERIFY(execute("BACKUP DATABASE [UFDATA_989_2026] TO DISK="+T3BackupRestorer::quoteLiteral(QDir::toNativeSeparators(backup))));
-        analysis=T3BackupRestorer::analyze(m_options,backup,server.backupDirectory);QFile::remove(backup);
+        analysis=T3BackupRestorer::analyze(m_options,backup,staging);QFile::remove(backup);
         QVERIFY2(analysis.success,qPrintable(analysis.error));QCOMPARE(analysis.sets.size(),2);
         const T3RestoreSelection later{analysis.sets.last(),"UFDATA_986_2026"};
         const auto laterResult=T3BackupRestorer::restore(m_options,analysis,{later},server.dataDirectory,server.logDirectory);
@@ -357,7 +362,21 @@ private slots:
         QVERIFY(query.exec("SELECT cAcc_Name,iYear,cTradeKind FROM UFSystem.dbo.UA_Account WHERE cAcc_Id='986'"));QVERIFY(query.next());
         QCOMPARE(query.value(0).toString(),accountName);QCOMPARE(query.value(1).toInt(),2026);QCOMPARE(query.value(2).toString(),trade);query.finish();
         QVERIFY(query.exec("SELECT COUNT(*) FROM UFDATA_986_2026.dbo.UA_Account"));QVERIFY(query.next());QCOMPARE(query.value(0).toInt(),0);query.finish();
-        QVERIFY(query.exec("SELECT COUNT(*) FROM sys.databases WHERE name LIKE 'T3Metadata[_]%'"));QVERIFY(query.next());QCOMPARE(query.value(0).toInt(),0);
+        QVERIFY(query.exec("SELECT COUNT(*) FROM sys.databases WHERE name LIKE 'T3Metadata[_]%'"));QVERIFY(query.next());QCOMPARE(query.value(0).toInt(),0);query.finish();
+
+        // The 2026 fixture has no account row. Alone it must still restore and register,
+        // using the source account ID even when the target database is renamed.
+        const QString annualTarget="UFDATA_985_2026";
+        QVERIFY(query.exec("SELECT DB_ID(N'UFDATA_985_2026')"));QVERIFY(query.next());QVERIFY(query.value(0).isNull());query.finish();
+        m_created<<annualTarget;m_restoreDatabases<<annualTarget;
+        QVERIFY(execute("BACKUP DATABASE [UFDATA_989_2026] TO DISK="+T3BackupRestorer::quoteLiteral(QDir::toNativeSeparators(backup))));
+        analysis=T3BackupRestorer::analyze(m_options,backup,staging);QFile::remove(backup);
+        QVERIFY2(analysis.success,qPrintable(analysis.error));QCOMPARE(analysis.sets.size(),1);
+        const auto annual=T3BackupRestorer::restore(m_options,analysis,{{analysis.sets.first(),annualTarget}},server.dataDirectory,server.logDirectory);
+        QVERIFY2(annual.error.isEmpty(),qPrintable(annual.error));QCOMPARE(annual.items.size(),1);QVERIFY(annual.items.first().success);
+        QVERIFY(query.exec("SELECT cAcc_Name,iYear,cTradeKind FROM UFSystem.dbo.UA_Account WHERE cAcc_Id='985'"));QVERIFY(query.next());
+        QCOMPARE(query.value(0).toString(),QString("989_2026"));QCOMPARE(query.value(1).toInt(),2026);
+        QVERIFY(!query.value(2).isNull());QVERIFY(query.value(2).toString().isEmpty());QVERIFY(!query.next());
     }
     void legacyDirectCompatibility()
     {

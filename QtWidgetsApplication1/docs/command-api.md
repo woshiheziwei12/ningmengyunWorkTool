@@ -30,6 +30,18 @@
 .\LemonWorkToolCli.exe auth cookie --source desktop --http-env Dev2
 ```
 
+### `diagnostics data`
+
+通过工作台按日期列出和批量下载排查包，也可读取问题资料或检查配置。
+
+`diagnostics data --input REQUEST.json|-`
+
+- `--input` UTF-8 JSON。list 按 date（默认北京时间今天）和 mobile 片段查询，batch 按 date 和 packageIds 下载。issue 按 number 取工单，可传 attachmentsOnly。manual 用 fileName 精确下载或用 number 查手动包。download 按任务查自动包。status 检查配置。
+
+```powershell
+.\LemonWorkToolCli.exe diagnostics data --input request.json
+```
+
 ### `wecom editor open`
 
 在已运行的工作台打开当前账号的官方文档编辑器。直接传任意文档分享链接。
@@ -112,6 +124,19 @@ $link | .\LemonWorkToolCli.exe wecom read --url-stdin
 .\LemonWorkToolCli.exe wecom login
 ```
 
+### `packages convert-counterparties`
+
+离线将往来单位合并到客户和供应商，按科目名称修改辅助类别，同步期初、凭证等相关引用；金额、年份不变，生成新文件。
+
+`packages convert-counterparties --input FILE --output-dir DIR`
+
+- `--input` AccountSet.json 或包含唯一 AccountSet.json 的导账 ZIP；不支持加密恢复备份。
+- `--output-dir` 输出目录。保留源文件及 ZIP 附件，不覆盖同名文件。没有往来单位时不生成输出。
+
+```powershell
+LemonWorkToolCli.exe packages convert-counterparties --input AccountSet.json --output-dir converted
+```
+
 ### `packages target`
 
 核对后台工作助手此环境的实际专业版导账地址。
@@ -123,6 +148,20 @@ $link | .\LemonWorkToolCli.exe wecom read --url-stdin
 
 ```powershell
 .\LemonWorkToolCli.exe packages target --http-env Dev2
+```
+
+### `packages importing`
+
+查询本次请求命中的导账服务实例，返回正在处理的账套数 count 和任务标识列表 importIds。
+
+`packages importing --http-env Pro|Dev2 [--importer ADDRESS] [--timeout-ms MS]`
+
+- `--http-env` 必填，须与工作助手当前环境一致。
+- `--importer` 工作助手当前环境下可选的专业版导账服务完整地址，默认使用该环境的主地址。
+- `--timeout-ms` 单次查询默认等待 35000 毫秒。
+
+```powershell
+.\LemonWorkToolCli.exe packages importing --http-env Dev2
 ```
 
 ### `packages upload`
@@ -168,7 +207,7 @@ $link | .\LemonWorkToolCli.exe wecom read --url-stdin
 
 - `--input` 与所选平台匹配的备份文件或目录。通用 BAK 在目录内递归查找 .bak。
 - `--instance` 平台恢复可在读取时指定本机实例。默认使用 .，或唯一发现的命名实例。通用 BAK 在 restore 指定。
-- `--platform` bak（默认）、t3、u8、tplus、kis-pro、inspur、xinzhongda、suda-3000-pro、suda-3000-std、suda-v3-industrial、suda-v3、suda-v5、suda-v7、suda-5000-pro、suda-7000。
+- `--platform` bak（默认）、t3（用友 T3/T6，别名 t6）、u8、tplus、kis-pro、inspur、xinzhongda、qiyou3e（企友 3E ZIP / BAK，本机恢复）、jinsui（航天金穗财税通 .001/.temp，数据重建）、suda-3000（自动识别并登记）、suda-5000（5000 恢复并登记）、suda-3000-pro、suda-3000-std、suda-v3-industrial、suda-v3、suda-v5、suda-v7、suda-5000-pro、suda-7000。
 - `--staging-dir` SQL Server 服务可读取的暂存目录，默认沿用工作助手配置。
 - `--timeout-ms` 等待清单的上限，默认 310000 毫秒。
 
@@ -207,6 +246,19 @@ $link | .\LemonWorkToolCli.exe wecom read --url-stdin
 .\LemonWorkToolCli.exe bak status --job-id $restore.data.jobId
 ```
 
+### `access lixin`
+
+将利信单账套 LBK 转为导账用 LexsenMain.mdb 和 LX编号.mdb。emptyTables 列出为查询补建的空表。
+
+`access lixin --input FILE --output-dir DIR`
+
+- `--input` 利信 .LBK 文件（zlx 版本 1）。
+- `--output-dir` 在该目录下新建“备份文件名_MDB”子目录，拒绝覆盖。
+
+```powershell
+.\LemonWorkToolCli.exe access lixin --input 'D:\input\sample.LBK' --output-dir 'D:\output'
+```
+
 ### `access convert`
 
 批量转换 AIS、AIY、MDB，在输出目录生成 Access 2002–2003 格式文件。
@@ -242,6 +294,36 @@ $cookie = $reply.data.ningmengCookie
 工具未启动或停在登录界面时，工作台通道尚未就绪，CLI 返回 `TOOL_NOT_RUNNING`。通道已就绪而当前会话取不到 Cookie 时返回 `AUTH_REQUIRED`。环境切换中返回 `BUSY`，指定环境与实际不符返回 `ENVIRONMENT_MISMATCH`。
 
 同一 Windows 用户同时运行多个工作台时，CLI 连接最先取得 Auth 通道的实例。`--http-env` 校验该实例的环境。需要改用另一实例时，退出当前提供通道的工作台，再重新启动并登录目标工作台，由它注册通道。
+
+## 问题资料下载
+
+工作台 → 查询与会话 → 问题资料下载。首次填写遥测 HTTPS 地址、管理台账号和密码，点击「验证并保存」。登录成功后使用当前 Windows 用户的 DPAPI 加密保存至 `%LOCALAPPDATA%\LemonCloud\LemonWorkTool\diagnostics-v1.dat`。会话失效时以原配置重新登录一次，密码或地址更改后需更新配置。「清除本地配置」只移除本机保存的信息。此配置独立于工作台正式、测试环境切换，请核对页面中的遥测地址。
+
+窗口可缩到托盘。按问题编号获取资料依赖已授权可读原表的企微机器人，工作台优先读取 `WECOM_CLI_EXE` 指向的可执行文件，再查本机 D 盘安装位置及 PATH。按完整手动包名、导账任务号下载 ZIP 无需机器人。
+
+```powershell
+'{"action":"status"}' | .\LemonWorkToolCli.exe diagnostics data --input -
+'{"action":"list"}' | .\LemonWorkToolCli.exe diagnostics data --input -
+'{"action":"list","date":"2026-12-16","mobile":"8000"}' | .\LemonWorkToolCli.exe diagnostics data --input -
+'{"action":"batch","date":"2026-12-16","packageIds":["替换为查询结果中的packageId"]}' | .\LemonWorkToolCli.exe diagnostics data --input -
+'{"action":"issue","number":"3900","attachmentsOnly":true}' | .\LemonWorkToolCli.exe diagnostics data --input -
+'{"action":"manual","fileName":"13800000000_导账排查文件_20261214153010.zip"}' | .\LemonWorkToolCli.exe diagnostics data --input -
+'{"action":"manual","number":"3900"}' | .\LemonWorkToolCli.exe diagnostics data --input -
+'{"action":"download","importId":"替换为导账任务号"}' | .\LemonWorkToolCli.exe diagnostics data --input -
+```
+
+直接连接当前用户命名管道 `\\.\pipe\LemonWorkTool.Diagnostics.v1.<Windows SID>` 时，在上述请求中加 `"protocolVersion":1`。每次连接发一行 UTF-8 JSON，含换行最多 8192 字节。每次处理一个请求，繁忙时返回 `busy`，工作台等待上限 30 分钟，超时后先看工作台下载结果。请求不接受网址、输出路径或登录凭据。
+
+- `status` 只返回 `configured`，不联网验证。
+- `list` 的 `date` 采用北京时间 YYYY-MM-DD，省略时查今天。`mobile` 可选，按连续 1 至 11 位数字筛选。返回 `date` 和 `items`，每项含 `packageId`、`time`（北京时间）、`mobile`、`source`（manual、automatic、online）、`bytes`。在线包无手机号。返回值含个人信息，勿记录或公开完整号码。
+- `batch` 传查询返回的 `date` 和 1 至 100 个不重复的 `packageIds`，省略日期时取今天。按顺序下载到本次独立目录，文件名含序号和标识前缀。检查 `complete`、`folder`、`files`、`errors`，成功和失败项都含 `packageId`。单包上限 1 GiB。只重试失败项，文件已变更时重新查询。
+- `issue` 用「导账问题处理2026」原子表的自动编号精确定位唯一记录。返回 `recordId`、`fields`、`folder`、`files`、`attachmentErrors`、`feedback` 和 `complete`。隐藏账号密码备注及用户昵称/手机号列。文件、截图、图片补充说明和处理完成数据包分别保留来源列名。工单查询成功时仍可能缺少资料，必须检查 `complete` 和各项错误。
+- Skill 先用 `issue` 加 `attachmentsOnly:true` 读取企微资料，此时 `feedback.code=deferred`、`complete=false`。由 AI 查看截图中的完整手动包名，按 `manual` + `fileName` 精确下载。只接受 `11位手机号_导账排查文件_14位北京时间.zip`。多份不同包名先问用户。按包名下载不受 24 小时限制。命令示例为虚构值，实际调用通过标准输入传 JSON，不把反馈信息写入命令行。
+- 看不清包名时使用 `manual` + `number`，查唯一手机号在登记前 24 小时的手动反馈。可补充已确认的 `mobile`。候选以 OSS 实际上传时间为准，唯一时下载，返回 `source=manual`、`path` 和 `bytes`。多份返回 `code=ambiguous_match` 和 `candidates`，向用户展示北京时间与大小，确认后在原请求中加所选 `packageId`。无匹配返回 `no_match`，不会自动改下自动反馈包。下载后核对包内的原软件、时间及账套。
+- 直接调用 `issue` 省略 `attachmentsOnly` 时，同时按手机号和登记时间查询手动包，结果放在 `feedback`。桌面页面可直接粘贴完整手动反馈包名，也可以按问题编号查询。在桌面页面中图片由操作者阅读。
+- `download` 传 `importId` 或成对的 `producerId`、`attemptId`。沿用遥测管理台 `feedback/latest` 选择最近可下载的自动反馈包，返回 `path`、`bytes`、`eventId` 和 `scope`。服务端可能允许下载资料不完整的包，需检查包内实际记录。
+
+资料保存在 `%LOCALAPPDATA%\LemonCloud\LemonWorkTool\Diagnostics` 下的独立子目录，不自动解压。附件可能包含客户数据，排查完成后按需清理。配套 skill 位于 `Tools/skills/diagnose-import-issue`，示例为 `$diagnose-import-issue 3900`。仅定位，不回写表格或修改业务代码。
 
 ## 企业微信数据接口
 
@@ -306,6 +388,8 @@ if ($target.ok -and $target.data.importerAddress -ceq $expected) {
 
 `packages target` 是只读查询，返回 `data.environment` 和 `data.importerAddress`。将已确认的地址与查询结果核对，通过后把返回的原始地址传给 `--expected-importer`。提交时地址变化会返回 `IMPORTER_MISMATCH`。
 
+`packages importing` 对应「云端账套 → 上传专业版账套 → 查询处理中的账套」。每次查询读取本次请求命中的服务实例，返回 `data.importerAddress`、`data.count`、`data.importIds`。实例空闲时数量为 0，列表为空。可以传入页面下拉框中的服务地址，例如 `packages importing --http-env Dev2 --importer http://localhost:55169`。
+
 上传受理返回 `data.status=accepted`、`data.importId`、`data.importerAddress` 和 `data.historySaved`。CLI 查询使用该任务保存的导账地址，并校验环境、账号和套餐。桌面历史列表使用同一范围。历史只保留最近 100 条，旧版未记录归属的任务可在工作助手切换到提交时的环境，选择对应地址并手动输入 ID 查询。
 
 查询成功时 `data.result` 是匹配任务的服务端结果。同步查询的退出码为 0 表示查询成功，业务结果由 `data.status` 判断。
@@ -354,8 +438,12 @@ if ($catalog.ok) {
 ```
 
 - `bak inspect --platform` 选择平台入口。平台恢复要求 `restore --instance` 与清单的 `readerInstance` 一致。省略读取实例时优先选择本机默认实例 `.`，其次是唯一的命名实例。缺少明确目标时，从错误中的 `localInstances` 选择后重新读取。通用 BAK 清单也提供 `defaultInstance` 供调用方选择。
-- 平台清单的 `recommendedDatabase` 通常是源库名。T3 和 U8 库名保留库类型和年度，账套号使用三位数字。U8 选择标记 `includesAllSets=true` 的首个业务库行，会一起恢复同包的其他业务库及元数据库。
-- 速达支持平台备份包或解包后的原生 `.bak`。所选版本决定目标库名筛选及账套表读取，清单用 `databaseNamePattern` 返回筛选条件。3000 Pro 识别以 `CWACCSET` 或 `SDAccset` 结尾、包含 `ACCSET.ACCSETNAME` 的账套库。新中大目标库名为 `USER` 加单位编号和备份年度。
+- 平台清单的 `recommendedDatabase` 通常是源库名。用友 T3/T6 共用 `--platform t3`，也接受 `--platform t6`。单年度包缺少名称时使用原账套号和年度（如 `008_2026`），缺少行业性质时留空。T3/T6 和 U8 库名保留库类型和年度，账套号使用三位数字。U8 选择标记 `includesAllSets=true` 的首个业务库行，会一起恢复同包的其他业务库及元数据库。
+- `--platform suda-3000` 接受原生 BAK、传统速达备份、SuperData v1/v2 单卷包。恢复目标使用“前缀_账套标识”。还原后根据业务表及关键列识别导账结构，空账套也按结构判断。标准版登记到同前缀的 `CWACCSET` 控制库，使用 `NAME`、`CORPNAME`；专业版 / 3000.NET 登记到 `SDAccset`，使用 `ACCSETNAME`、`CORPNAME`。已有控制库的两个后缀均检查实际结构。缺少匹配控制库且目标名称空闲时，创建导账用控制库和最小账套表。
+- 查看 `items[].sudaRegistration` 的 `edition`、`controlDatabase`、`registered` 和 `message` 获取识别和登记结果。两套结构同时匹配或均未匹配时保留业务库，分别返回 `ambiguous`、`unknown`，并暂停登记。显式 `suda-3000-std`、`suda-3000-pro` 支持原有控制库备份；恢复业务备份时同样按实库识别。
+- 新中大目标库名为 `USER` 加单位编号和备份年度。
+- `bak inspect --platform qiyou3e --instance . --input FILE` 读取企友 3E ZIP 或单个 BAK。按返回的 `file`、`database` 和 `set` 选择各行，逐个执行 `bak restore --wait`。使用本机 Windows 身份验证。新建业务库后，从 `Sys_Zt.ZtMc` 读取账套名，空值回退到 `Dwmc`，创建或追加本工具的控制库 `CF3E_Admin.dbo.Zt_Gl`。同名业务库仅在最新完整恢复历史的备份集 ID 和数据库族标识均匹配时复用。此时只补建或核对控制库，返回 `items[].databaseRestored=false` 和 `accountPickerVerified=true`。来源无法确认时拒绝复用。导账列表按 `Sjkmc||Ztmc` 回读，不覆盖已存在的登记或原软件控制库。
+- `access lixin` 独立在本机运行，无需工作台登录。需 32 位 ADO、ADOX、Jet 4.0。保留 `mainFile` 和 `accountFile` 在同一目录，导账时选择前者。返回的 `tables` 只计备份原表，`emptyTables` 单列为查询补建的辅助核算空表。目标目录已存在或输入损坏时不会覆盖。
 - 平台结果的 `accountPickerVerified=true` 和 `accounts` 表示工作台用当前 Windows 用户在目标实例确认了数据库可访问、账套列表可查询。若库已经恢复但账套列表验证失败，失败结果仍保留 `items[].databaseRestored`，便于核对并保留已恢复的库。通用 BAK 只验证数据库恢复。
 
 ## JSON 和退出码
@@ -387,3 +475,9 @@ if ($catalog.ok) {
 ```powershell
 pwsh -NoProfile -File Tools/Update-CommandApi.ps1 -CliPath 'D:\path\LemonWorkToolCli.exe'
 ```
+
+### 速达 5000 恢复
+
+`bak inspect --platform suda-5000 --input "C:\Backup\sample.SDF" --instance ".\SQL2008R2"` 读取 SDF ZIP（`SDACCSET.SDB` 和可选 `ACCSETINFO`），也接受原生 BAK 和已支持的速达包装。随后按返回的任务和备份集执行 `bak restore`。目标库必须为“前缀_账套标识”，同名库不覆盖。
+
+5000 恢复校验标准业务表关键列，登记同前缀 `SDAccset.dbo.ACCSET(NAME,CORPNAME)`，不复用 `CWACCSET`，不接受 3000 专业版业务结构。结果 `items[].sudaRegistration.edition` 为 `5000`，`registered` 表示控制表已回读确认。原 `suda-5000-pro` 参数继续支持控制库备份，业务库备份改为走相同 5000 自动登记流程。包装信息不替代业务结构核验；失败时保留已还原业务库并报告登记原因。

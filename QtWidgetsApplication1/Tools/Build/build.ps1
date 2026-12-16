@@ -1,9 +1,9 @@
-param([ValidateSet('Debug','Release')][string]$BuildConfiguration='Release', [switch]$BridgeTests, [switch]$CredentialTests, [switch]$SmokeTest, [switch]$AccessConversionTests, [switch]$CopyLocalSqlConfiguration)
+param([ValidateSet('Debug','Release')][string]$BuildConfiguration='Release', [switch]$DiagnosticTests, [switch]$BridgeTests, [switch]$CredentialTests, [switch]$SmokeTest, [switch]$AccessConversionTests, [switch]$CopyLocalSqlConfiguration)
 # Requires PowerShell 7 for ProcessStartInfo.ArgumentList.
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
-if (@(@($BridgeTests, $CredentialTests, $SmokeTest, $AccessConversionTests) | Where-Object { $_ }).Count -gt 1) { throw 'Select at most one test target.' }
-$mode = if ($AccessConversionTests) { "AccessConversion-$BuildConfiguration" } elseif ($CredentialTests) { "Credentials-$BuildConfiguration" } elseif ($SmokeTest) { "Smoke-$BuildConfiguration" } elseif ($BridgeTests) { "Tests-$BuildConfiguration" } else { $BuildConfiguration }
+if (@(@($DiagnosticTests, $BridgeTests, $CredentialTests, $SmokeTest, $AccessConversionTests) | Where-Object { $_ }).Count -gt 1) { throw 'Select at most one test target.' }
+$mode = if ($DiagnosticTests) { "Diagnostics-$BuildConfiguration" } elseif ($AccessConversionTests) { "AccessConversion-$BuildConfiguration" } elseif ($CredentialTests) { "Credentials-$BuildConfiguration" } elseif ($SmokeTest) { "Smoke-$BuildConfiguration" } elseif ($BridgeTests) { "Tests-$BuildConfiguration" } else { $BuildConfiguration }
 $work = Join-Path $root "BuildCheck/Repository/$mode"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 $priorLogs = @(Get-ChildItem -LiteralPath $work -File | Where-Object { $_.Extension -in @('.json','.log') })
@@ -64,9 +64,10 @@ try {
         CredentialTests=if ($CredentialTests) { 'true' } else { 'false' };
         AccessConversionTests=if ($AccessConversionTests) { 'true' } else { 'false' };
         SmokeTest=if ($SmokeTest) { 'true' } else { 'false' };
-        CopyLocalSqlConfiguration=if ($CopyLocalSqlConfiguration -and !$BridgeTests -and !$CredentialTests -and !$SmokeTest -and !$AccessConversionTests) { 'true' } else { 'false' };
+        CopyLocalSqlConfiguration=if ($CopyLocalSqlConfiguration -and !$DiagnosticTests -and !$BridgeTests -and !$CredentialTests -and !$SmokeTest -and !$AccessConversionTests) { 'true' } else { 'false' };
         BridgeTests=if ($BridgeTests) { 'true' } else { 'false' };
-        TargetName=if ($AccessConversionTests) { 'Access2003ConversionTests' } elseif ($CredentialTests) { 'SqlCredentialsTests' } elseif ($SmokeTest) { 'WorkspaceUiSmoke' } elseif ($BridgeTests) { 'BrowserLoginBridgeTests' } else { 'QtWidgetsApplication1' }
+        DiagnosticTests=if ($DiagnosticTests) { 'true' } else { 'false' }
+        TargetName=if ($DiagnosticTests) { 'DiagnosticDownloadTests' } elseif ($AccessConversionTests) { 'Access2003ConversionTests' } elseif ($CredentialTests) { 'SqlCredentialsTests' } elseif ($SmokeTest) { 'WorkspaceUiSmoke' } elseif ($BridgeTests) { 'BrowserLoginBridgeTests' } else { 'QtWidgetsApplication1' }
     }
     foreach ($argument in @("$root\QtWidgetsApplication1\QtWidgetsApplication1.vcxproj",'/t:Build','/nr:false','/m:1','/nologo','/v:minimal')) { $start.ArgumentList.Add($argument) }
     foreach ($key in $props.Keys) { $start.ArgumentList.Add("/p:$key=$($props[$key])") }

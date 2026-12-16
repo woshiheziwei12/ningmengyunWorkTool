@@ -187,7 +187,8 @@ QString T3BackupRestorer::resolveSource(const QString& path, QString* error)
 {
     if(error)error->clear();
     QFileInfo info(path);
-    if(info.isDir() || info.fileName().compare(QStringLiteral("UF2KAct.Lst"),Qt::CaseInsensitive)==0)
+    const QStringList manifests{"UF2KAct.Lst", "UF2KYer.Lst", "UfErpAct.Lst", "UfErpYer.Lst"};
+    if(info.isDir() || manifests.contains(info.fileName(), Qt::CaseInsensitive))
     {
         QDir directory=info.isDir()?QDir(info.absoluteFilePath()):info.dir();
         const auto files=directory.entryInfoList(QDir::Files);
@@ -209,7 +210,7 @@ QString T3BackupRestorer::prepareFile(const QString& source,const QString& direc
     if(!input.open(QIODevice::ReadOnly)){*error=input.errorString();return {};}
     const QByteArray magic=input.peek(4);
     const bool gzip=magic.startsWith(QByteArray::fromHex("1f8b08"));
-    if(!gzip && magic!=QByteArray("TAPE",4)){*error=QString::fromUtf8(u8"不支持此备份格式：请选择 T3 的 GZIP 备份包或标准 SQL Server .bak 文件。");return {};}
+    if(!gzip && magic!=QByteArray("TAPE",4)){*error=QString::fromUtf8(u8"不支持此备份格式：请选择 T3/T6 的 GZIP 备份包或标准 SQL Server .bak 文件。");return {};}
     if(directory.trimmed().isEmpty() || !QDir(directory).exists())
     { *error=QString::fromUtf8(u8"备份暂存目录不存在或当前 Windows 用户无法访问。");return {}; }
     QTemporaryFile output(QDir(directory).filePath(QStringLiteral("T3Restore_XXXXXX.bak")));
@@ -318,7 +319,7 @@ T3BackupAnalysis T3BackupRestorer::analyze(const T3SqlConnection& options,const 
         QFile input(resolved);if(!input.open(QIODevice::ReadOnly)){result.error=input.errorString();return result;}
         const auto magic=input.peek(4);input.close();
         if(magic!="TAPE"&&!magic.startsWith(QByteArray::fromHex("1f8b08")))
-        {result.error=QString::fromUtf8(u8"请选择 GZIP T3 备份或标准 SQL Server .bak。");return result;}
+        {result.error=QString::fromUtf8(u8"请选择 GZIP T3/T6 备份或标准 SQL Server .bak。");return result;}
         const auto transferred=RemoteFileTransfer::upload(resolved,staging,
             magic=="TAPE"?RemoteFileTransfer::InputEncoding::RawFile:RemoteFileTransfer::InputEncoding::Gzip,cancel,progress);
         result.error=transferred.error;if(!result.error.isEmpty())return result;
@@ -410,7 +411,7 @@ QString T3BackupRestorer::registerAccountSql(const T3RestoreSelection& selection
     const QString& controlDatabase)
 {
     if(!validateCollectionSelections({selection}).isEmpty() || selection.accountName.trimmed().isEmpty()
-        || selection.tradeKind.trimmed().isEmpty() || selection.accountName.size()>120 || selection.tradeKind.size()>120
+        || selection.accountName.size()>120 || selection.tradeKind.size()>120
         || selection.accountName.contains(QChar(0)) || selection.tradeKind.contains(QChar(0)))return {};
     const auto parts=t3DatabaseParts(selection.targetDatabase);
     // Lock the account through registration; preflight exercises constraints then rolls back.
@@ -440,8 +441,10 @@ QString T3BackupRestorer::accountMetadataSql(const T3RestoreSelection& selection
         .arg(quoteIdentifier(selection.targetDatabase),extended?QStringLiteral("UA_Account_Ex"):QStringLiteral("UA_Account"),
             quoteLiteral(t3DatabaseParts(selection.backup.databaseName).captured(1)));
 }
-static bool t3ReadAccount(QSqlDatabase& db,T3RestoreSelection* selection,QString* error)
+static bool t3ReadAccount(QSqlDatabase& db,T3RestoreSelection* selection,bool singleYear,QString* error,
+    const T3BackupRestorer::Progress& progress)
 {
+    QString accountName, tradeKind;
     for(bool extended:{true,false})
     {
         const QString table=extended?QStringLiteral("UA_Account_Ex"):QStringLiteral("UA_Account");
@@ -453,12 +456,27 @@ static bool t3ReadAccount(QSqlDatabase& db,T3RestoreSelection* selection,QString
         {*error=query.lastError().text();return false;}
         if(!query.next())
         {if(query.lastError().isValid()){*error=query.lastError().text();return false;}continue;}
-        selection->accountName=query.value(0).toString().trimmed();selection->tradeKind=query.value(1).toString().trimmed();
+        const QString name=query.value(0).toString().trimmed();
+        const QString kind=query.value(1).toString().trimmed();
         if(query.next() || query.lastError().isValid())
         {*error=QString::fromUtf8(u8"备份中的账套信息不唯一或读取失败。");return false;}
-        if(!selection->accountName.isEmpty() && !selection->tradeKind.isEmpty()
-            && selection->accountName.size()<=120 && selection->tradeKind.size()<=120
-            && !selection->accountName.contains(QChar(0)) && !selection->tradeKind.contains(QChar(0)))return true;
+        if(name.size()>120 || kind.size()>120 || name.contains(QChar(0)) || kind.contains(QChar(0)))
+        {*error=QString::fromUtf8(u8"备份中的账套名称或行业性质超过长度限制或包含无效字符。");return false;}
+        if(!name.isEmpty() && !kind.isEmpty())
+        {selection->accountName=name;selection->tradeKind=kind;return true;}
+        if(accountName.isEmpty())accountName=name;
+        if(tradeKind.isEmpty())tradeKind=kind;
+    }
+    if(singleYear)
+    {
+        const auto source=t3DatabaseParts(selection->backup.databaseName);
+        selection->accountName=accountName.isEmpty() ? source.captured(1)+'_'+source.captured(2) : accountName;
+        selection->tradeKind=tradeKind;
+        if(accountName.isEmpty())
+            t3Report(progress,QString::fromUtf8(u8"单年度备份缺少账套名称，使用原账套号和年度登记为 %1。").arg(selection->accountName));
+        if(tradeKind.isEmpty())
+            t3Report(progress,QString::fromUtf8(u8"单年度备份缺少行业性质，采集登记时留空。"));
+        return true;
     }
     *error=QString::fromUtf8(u8"备份的 UA_Account_Ex / UA_Account 中未找到完整的账套名称和行业性质。");return false;
 }
@@ -481,7 +499,7 @@ QString T3BackupRestorer::restoreSql(const QString& backupPath,const T3RestoreSe
         .arg(quoteLiteral(selection.targetDatabase),quoteIdentifier(selection.targetDatabase),t3DiskLiteral(backupPath))
         .arg(selection.backup.position).arg(moves.join(QStringLiteral(", ")));
 }
-static bool t3LoadBackupAccount(QSqlDatabase& db,const QString& backupPath,const T3BackupSet& firstSet,
+static bool t3LoadBackupAccount(QSqlDatabase& db,const QString& backupPath,const T3BackupSet& firstSet,bool singleYear,
     const QString& dataDirectory,const QString& logDirectory,T3RestoreSelection* account,QString* error,
     const T3BackupRestorer::Progress& progress)
 {
@@ -513,7 +531,7 @@ static bool t3LoadBackupAccount(QSqlDatabase& db,const QString& backupPath,const
     };
     struct Cleanup { std::function<void()> action; ~Cleanup(){action();} } guard{[&](){cleanup();}};
     t3Report(progress,QString::fromUtf8(u8"从首年度 %1 自动提取账套信息（完成后清理临时库）...").arg(firstSet.databaseName));
-    bool ok=t3Execute(db,sql,error) && t3ReadAccount(db,account,error);
+    bool ok=t3Execute(db,sql,error) && t3ReadAccount(db,account,singleYear,error,progress);
     if(!cleanup())ok=false;
     return ok;
 }
@@ -598,10 +616,11 @@ T3RestoreResult T3BackupRestorer::restore(const T3SqlConnection& options,const T
             if(parts.hasMatch() && parts.captured(1)==sourceId && set.position<firstSet.position)firstSet=set;
         }
         T3RestoreSelection account;
-        if(!t3LoadBackupAccount(session.db,analysis.preparedPath,firstSet,dataDirectory,logDirectory,&account,&result.error,progress))
+        if(!t3LoadBackupAccount(session.db,analysis.preparedPath,firstSet,current.size()==1,dataDirectory,logDirectory,&account,&result.error,progress))
         {result.error=QString::fromUtf8(u8"自动读取备份账套信息失败，尚未恢复目标年度库：%1").arg(t3Redact(result.error,options));return result;}
         accounts.insert(sourceId,account);
-        t3Report(progress,QString::fromUtf8(u8"已自动读取账套：%1；行业性质：%2").arg(account.accountName,account.tradeKind));
+        t3Report(progress,QString::fromUtf8(u8"待登记账套：%1；行业性质：%2").arg(account.accountName,
+            account.tradeKind.isEmpty()?QString::fromUtf8(u8"（空）"):account.tradeKind));
     }
     if(t3Cancelled(cancel)){result.stopped=true;return result;}
     t3Report(progress,QString::fromUtf8(u8"准备采集控制库 UFSystem，并检查账套登记信息..."));

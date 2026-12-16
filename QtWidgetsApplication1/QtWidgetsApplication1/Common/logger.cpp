@@ -73,6 +73,11 @@ QString quoteArg(const QString &arg)
 
 void messageHandler(QtMsgType type, const QMessageLogContext &context, const QString &message)
 {
+    // Qt 5 can include the full request URL in its internal network diagnostics.
+    if (message.contains("/internal/v2/console/") || message.contains("wdcdn.qpic.cn/")) {
+        writeLine(levelText(type), QStringLiteral("问题资料下载网络消息（已隐藏请求信息）"));
+        return;
+    }
     QString line = message;
     if (context.file)
     {

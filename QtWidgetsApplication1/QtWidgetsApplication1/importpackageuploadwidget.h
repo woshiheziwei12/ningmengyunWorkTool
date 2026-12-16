@@ -54,6 +54,7 @@ private:
     };
 
     void setupUi();
+    void queryImportingRecords(const QString &host, LocalToolServer::Reply complete);
     void startUpload(const QString &zipPath);
     void beginUpload(const ImportPackageUploadRequest &request, LocalToolServer::Reply reply = {});
     void startResultQuery(const QString &importId, const QString &host, LocalToolServer::Reply reply = {});

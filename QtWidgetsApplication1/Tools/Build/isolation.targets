@@ -8,6 +8,7 @@
   </ItemDefinitionGroup>
   <Import Project="../../Tests/BrowserLoginBridgeTests.targets" Condition="'$(BridgeTests)'=='true'" />
   <Import Project="../../Tests/SqlCredentialsTests.targets" Condition="'$(CredentialTests)'=='true'" />
+  <Import Project="../../Tests/DiagnosticDownloadTests.targets" Condition="'$(DiagnosticTests)'=='true'" />
   <Import Project="../../Tests/Access2003ConversionTests.targets" Condition="'$(AccessConversionTests)'=='true'" />
   <Import Project="../../Tests/WorkspaceUiSmoke.targets" Condition="'$(SmokeTest)'=='true'" />
   <Target Name="ReportIsolatedPaths" BeforeTargets="PrepareForBuild">

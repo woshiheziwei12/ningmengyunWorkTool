@@ -1,4 +1,5 @@
-﻿#include "jsonquerywidget.h"
+﻿#include "WorkspaceArt.h"
+#include "jsonquerywidget.h"
 #include "Common/repairinputfileutils.h"
 #include "Common/globaldata.h"
 #include "Common/logger.h"
@@ -1471,8 +1472,8 @@ void JsonQueryWidget::fillFileTable()
         m_pFileTable->setItem(i, 3, new QTableWidgetItem(QStringLiteral("%1/%2").arg(info.arrayCount).arg(info.recordCount)));
         m_pFileTable->setItem(i, 4, new QTableWidgetItem(QDir::toNativeSeparators(rootDir.relativeFilePath(info.jsonPath))));
 
-        QTableWidgetItem *statusItem = new QTableWidgetItem(info.status);
-        statusItem->setForeground(info.valid ? QColor(110, 224, 177) : QColor(255, 139, 162));
+        QTableWidgetItem *statusItem = new WorkspaceArt::StatusItem(info.status);
+        statusItem->setData(WorkspaceArt::StatusItem::ToneRole, info.valid ? WorkspaceArt::StatusItem::Success : WorkspaceArt::StatusItem::Error);
         m_pFileTable->setItem(i, 5, statusItem);
 
         for (int col = 0; col < m_pFileTable->columnCount(); ++col)

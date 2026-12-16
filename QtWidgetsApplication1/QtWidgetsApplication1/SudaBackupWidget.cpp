@@ -1,4 +1,4 @@
-﻿#include "Common/RestorePreferences.h"
+#include "Common/RestorePreferences.h"
 #include <QLabel>
 #include "SudaBackupWidget.h"
 #include "Common/SudaBackupUnpacker.h"
@@ -48,7 +48,7 @@ SudaBackupWidget::SudaBackupWidget(QWidget* parent) : QWidget(parent)
     auto* title = new QLabel(QStringLiteral("破解速达备份包"), this);
     title->setObjectName(QStringLiteral("labelPageTitle"));
     layout->addWidget(title);
-    auto* description = new QLabel(QStringLiteral("选择或拖入一个速达备份包（支持传统备份及 Pro 的 .SDB 备份），解包导出 .bak 文件。"), this);
+    auto* description = new QLabel(QStringLiteral("选择或拖入速达备份，导出 .bak 文件。如需识别版本和登记账套，请选择“恢复并识别版本”。"), this);
     description->setWordWrap(true);
     layout->addWidget(description);
     auto* versionNote = new QLabel(QStringLiteral("导出文件保留原数据库版本，恢复时请使用兼容的 SQL Server。"), this);
@@ -126,7 +126,7 @@ SudaBackupWidget::SudaBackupWidget(QWidget* parent) : QWidget(parent)
 
     connect(m_sourceButton, &QPushButton::clicked, this, [this]() {
         const QString file = QFileDialog::getOpenFileName(this, QStringLiteral("选择速达备份包"),
-            RestorePreferences::backupDirectory(), QStringLiteral("速达备份 (*.bak *.BAK *.sdb *.SDB *.sdq *.SDQ);;所有文件 (*)"));
+            RestorePreferences::backupDirectory(), QStringLiteral("速达备份 (*.bak *.BAK *.sdb *.SDB *.sdq *.SDQ *.sdf *.SDF);;所有文件 (*)"));
         if (!file.isEmpty())
         {
             RestorePreferences::setBackupDirectory(QFileInfo(file).absolutePath());refreshSharedPaths();

@@ -1,4 +1,5 @@
-﻿#include "Common/sessiontaskguard.h"
+﻿#include "WorkspaceArt.h"
+#include "Common/sessiontaskguard.h"
 #include "Common/repairinputfileutils.h"
 #include "subjectcodeconflictwidget.h"
 
@@ -608,19 +609,19 @@ void SubjectCodeConflictWidget::refreshTable()
         fileItem->setToolTip(fileItem->text());
         m_pTable->setItem(row, 4, fileItem);
 
-        QTableWidgetItem *statusItem = new QTableWidgetItem(source.status);
+        QTableWidgetItem *statusItem = new WorkspaceArt::StatusItem(source.status);
         if (!source.valid)
         {
-            statusItem->setForeground(QColor(255, 139, 162));
+            statusItem->setData(WorkspaceArt::StatusItem::ToneRole, WorkspaceArt::StatusItem::Error);
             statusItem->setToolTip(source.errorMessage);
         }
         else if (source.conflicts.isEmpty())
         {
-            statusItem->setForeground(QColor(110, 224, 177));
+            statusItem->setData(WorkspaceArt::StatusItem::ToneRole, WorkspaceArt::StatusItem::Success);
         }
         else if (source.status == QStringLiteral("\u5df2\u5904\u7406"))
         {
-            statusItem->setForeground(QColor(110, 224, 177));
+            statusItem->setData(WorkspaceArt::StatusItem::ToneRole, WorkspaceArt::StatusItem::Success);
             statusItem->setToolTip(QDir::toNativeSeparators(source.outputZipPath));
         }
         m_pTable->setItem(row, 5, statusItem);

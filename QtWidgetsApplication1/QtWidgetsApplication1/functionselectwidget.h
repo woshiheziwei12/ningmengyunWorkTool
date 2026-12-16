@@ -8,8 +8,8 @@ class QGridLayout;
 class QStackedWidget;
 class QLineEdit;
 class QLabel;
+class QScrollArea;
 
-// Shared category IDs keep the dashboard and persistent navigation consistent.
 class FunctionSelectWidget : public QWidget
 {
     Q_OBJECT
@@ -27,17 +27,20 @@ protected:
     void resizeEvent(QResizeEvent *event) override;
 private:
     struct CategoryPage {
+        QScrollArea *scroll = nullptr;
         QGridLayout *grid = nullptr;
         QLineEdit *search = nullptr;
         QLabel *empty = nullptr;
         QLabel *heading = nullptr;
+        QLabel *summary = nullptr;
         QLabel *shortcutsHeading = nullptr;
         QVector<QPushButton*> cards;
     };
     void reflowCards();
-    QPushButton *createFunctionButton(const QString &title, const QString &description,
-        const QString &iconText, const QString &objectName, const QString &accent,
-        bool featured, const QString &badgeText = QString());
+    void updateDailyReading();
+    QLabel *m_readingTitle = nullptr;
     QStackedWidget *m_pages = nullptr;
     QVector<CategoryPage> m_categories;
+    QVector<QPushButton*> m_shortcuts;
+    QVector<QPushButton*> m_sections;
 };

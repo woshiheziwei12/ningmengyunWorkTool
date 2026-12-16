@@ -1,0 +1,13 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <ClCompile Remove="@(ClCompile)" />
+    <QtMoc Remove="@(QtMoc)" />
+    <QtRcc Remove="@(QtRcc)" />
+    <QtUic Remove="@(QtUic)" />
+    <ResourceCompile Remove="@(ResourceCompile)" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)DiagnosticDownloadTests.cpp;Common\LocalToolServer.cpp;DiagnosticDownloadWidget.cpp">
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemGroup>
+  <ItemDefinitionGroup><Link><SubSystem>Console</SubSystem></Link></ItemDefinitionGroup>
+</Project>

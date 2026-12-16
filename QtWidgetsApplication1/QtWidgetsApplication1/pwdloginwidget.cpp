@@ -342,12 +342,13 @@ void PwdLoginWidget::onFetchServiceParamsFinished(QNetworkReply *reply)
                 m_pendingSession.m_nServiceId = QString::fromUtf8(ck.value()).toInt();
         }
 
-        bool hasServiceParams = m_pendingSession.m_nServiceId != 0 && !m_pendingSession.m_strAppAsId.isEmpty();
+        // A finance service can exist before its first account set is created.
+        const bool hasServiceParams = m_pendingSession.m_nServiceId > 0;
         reply->deleteLater();
 
         if (!hasServiceParams)
         {
-            qDebug() << QStringLiteral("wbgate未返回serviceId/appAsId，尝试从工作台套餐列表获取");
+            qDebug() << QStringLiteral("wbgate未返回有效serviceId，尝试从工作台套餐列表获取");
             fetchPlanServiceParams();
             return;
         }
@@ -413,7 +414,7 @@ void PwdLoginWidget::onFetchPlanFinished(QNetworkReply *reply)
 
         int serviceId = plan["id"].toInt();
         QString appAsId = plan["lastAccountSet"].toObject()["appAsid"].toString();
-        if (serviceId == 0 || appAsId.isEmpty())
+        if (serviceId <= 0)
             continue;
 
         int administrator = plan["administrator"].toInt();
@@ -434,7 +435,7 @@ void PwdLoginWidget::onFetchPlanFinished(QNetworkReply *reply)
     }
 
     // 没有找到 administrator 匹配的，使用 fallback
-    if (fallbackServiceId != 0 && !fallbackAppAsId.isEmpty())
+    if (fallbackServiceId > 0)
     {
         m_pendingSession.m_nServiceId = fallbackServiceId;
         m_pendingSession.m_strAppAsId = fallbackAppAsId;
@@ -442,7 +443,7 @@ void PwdLoginWidget::onFetchPlanFinished(QNetworkReply *reply)
         return;
     }
 
-    failLogin(QStringLiteral("未获取到账套服务编号，请确认账号是否有柠檬云财务账套"));
+    failLogin(QStringLiteral("未获取到财务服务编号，请确认账号是否有柠檬云财务套餐"));
 }
 
 QString PwdLoginWidget::credentialsPath(const QString &directory) const

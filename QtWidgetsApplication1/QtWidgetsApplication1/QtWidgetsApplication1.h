@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <QtWidgets/QMainWindow>
 #include <QPointer>
@@ -13,6 +13,8 @@ class BackupAccountSetWidget;
 class RepairAccountSetWidget;
 class JsonQueryWidget;
 class WecomDocumentWidget;
+class DiagnosticDownloadWidget;
+class CaptureBridge;
 class WecomLocalServer;
 class LocalToolServer;
 class BrowserLoginBridge;
@@ -21,6 +23,7 @@ class SubjectCodeSeparatorWidget;
 class ImportPackageUploadWidget;
 class SubjectBalanceImportWidget;
 class AllowNullAaTypeWidget;
+class CounterpartyConversionWidget;
 class EmptySubjectNameWidget;
 class ReferenceAccountCodeRepairWidget;
 class NonLeafVoucherRepairWidget;
@@ -93,7 +96,7 @@ private:
     QVector<QPushButton*> m_categoryButtons;
     int m_returnCategory = 0;
     void showDeleteAccountSet();
-    void showBackupAccountSet();
+    void showBackupAccountSet(bool restore = false);
     void showRepairAccountSet();
     void showVoucherDateRepair();
     void showSiblingNameRepair();
@@ -107,6 +110,7 @@ private:
     void ensureImportPackageUpload();
     void showSubjectBalanceImport();
     void showAllowNullAaType();
+    void showCounterpartyConversion();
     void showReferenceAccountCodeRepair();
     void showNonLeafVoucherRepair();
     void showTrimSubjectName();
@@ -127,9 +131,12 @@ private:
     FunctionSelectWidget *m_pFunctionSelectWidget;
     DeleteAccountSetWidget *m_pDeleteAccountSetWidget;
     BackupAccountSetWidget *m_pBackupAccountSetWidget;
+    BackupAccountSetWidget *m_cloudRestoreWidget = nullptr;
     RepairAccountSetWidget *m_pRepairAccountSetWidget;
     JsonQueryWidget *m_pJsonQueryWidget;
     WecomDocumentWidget *m_pWecomDocumentWidget = nullptr;
+    DiagnosticDownloadWidget *m_diagnostics = nullptr;
+    CaptureBridge *m_captureBridge = nullptr;
     WecomLocalServer *m_wecomLocalServer = nullptr;
     LocalToolServer *m_packageLocalServer = nullptr;
     LocalToolServer *m_bakLocalServer = nullptr;
@@ -140,6 +147,7 @@ private:
     ImportPackageUploadWidget *m_pImportPackageUploadWidget;
     SubjectBalanceImportWidget *m_pSubjectBalanceImportWidget = nullptr;
     AllowNullAaTypeWidget *m_pAllowNullAaTypeWidget;
+    CounterpartyConversionWidget *m_counterpartyConversion = nullptr;
     EmptySubjectNameWidget *m_pEmptySubjectNameWidget;
     EmptySubjectNameWidget *m_pTrimSubjectNameWidget;
     ReferenceAccountCodeRepairWidget *m_pReferenceAccountCodeRepairWidget;
@@ -151,6 +159,7 @@ private:
     VoucherGroupNumWidget *m_pVoucherGroupNumWidget = nullptr;
     QPushButton *m_pBtnOpenWebsite;
     QPushButton *m_pBtnHome;
+    QPushButton *m_headerBack = nullptr;
     QLabel *m_pHeaderTitle;
     QLabel *m_pHeaderSubtitle;
     QWidget *m_pSideBarWidget;

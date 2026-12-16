@@ -1,4 +1,5 @@
-﻿#include "Common/SqlRestoreRouting.h"
+﻿#include "WorkspaceArt.h"
+#include "Common/SqlRestoreRouting.h"
 #include "Common/RestorePreferences.h"
 #include "T3RestoreWidget.h"
 #include "KisProRestoreWidget.h"
@@ -387,7 +388,7 @@ void runRestoreCompatibilityTests()
         checkRestore(widget.findChild<QLineEdit*>("t3Staging")->text()==staging.path(),"real target switch keeps shared staging setting");
         timeout.stop();
         const QString screenshot=QCoreApplication::arguments().value(1)+"/t3-compatible-read.png";
-        QFile style(":/Resource/qss/workspace.css");if(style.open(QIODevice::ReadOnly))widget.setStyleSheet(QString::fromUtf8(style.readAll()));
+        widget.setStyleSheet(WorkspaceArt::defaultStyleSheet());
         QScrollArea preview;preview.setWidgetResizable(true);preview.setWidget(&widget);
         preview.setAttribute(Qt::WA_DontShowOnScreen);preview.resize(1200,1500);preview.show();
         for(int i=0;i<5;++i)QCoreApplication::processEvents();

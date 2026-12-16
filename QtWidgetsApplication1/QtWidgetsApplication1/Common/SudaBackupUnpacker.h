@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <cstdint>
 #include <functional>
@@ -19,7 +19,9 @@ class SudaBackupUnpacker
 {
 public:
     // Windows, C++11, zlib and system Cabinet API. Destination must not exist; parent must exist.
-    // Supports single-volume SD19960617 and SuperData v1 with one SDBackup.bak member.
+    // Supports single-volume SD19960617 and SuperData v1/v2 with one SDBackup.bak member.
+    // Also supports SDF ZIP with SDACCSET.SDB and optional ACCSETINFO (stored/deflate).
+    // ZIP64, split, encrypted and data-descriptor ZIPs are rejected.
     // Embedded CAB size must fit the Cabinet API's signed 32-bit seek range.
     // Only publishes content with the SQL Server TAPE media signature.
     static SudaUnpackResult unpack(

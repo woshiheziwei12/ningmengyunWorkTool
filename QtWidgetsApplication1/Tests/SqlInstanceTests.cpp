@@ -1,4 +1,4 @@
-﻿#include "Common/SqlTargetSelector.h"
+#include "Common/SqlTargetSelector.h"
 #include "Common/RestorePreferences.h"
 #include "Common/DatabaseCleaner.h"
 #include "T3RestoreWidget.h"
@@ -113,9 +113,11 @@ void runSqlInstanceTests()
 
     BackupRestoreWidget unified;
     auto* software = unified.findChild<QComboBox*>("restoreSoftware");
-    checkInstance(software && software->count() == 8 && !software->isEditable(), "one entry with seven software choices and generic BAK restore");
     const QMap<int, QString> pageNames = {{20,"t3RestorePage"},{22,"u8RestorePage"},{25,"tplusRestorePage"},
-        {26,"kisProRestorePage"},{27,"inspurRestorePage"},{28,"xinZhongDaRestorePage"},{19,"sudaBackupPage"},{29,"bakRestorePage"}};
+        {26,"kisProRestorePage"},{27,"inspurRestorePage"},{28,"xinZhongDaRestorePage"},{19,"suda3000RestorePage"},
+        {31,"suda5000RestorePage"},{29,"bakRestorePage"},{32,"jinsuiRestorePage"},
+        {33,"lixinRestorePage"},{34,"qiyouRestorePage"}};
+    checkInstance(software && software->count() == pageNames.size() && !software->isEditable(), "one selector with distinct restore options");
     for (int i = 0; i < software->count(); ++i) {
         software->setCurrentIndex(i);
         const auto pageName = pageNames.value(software->currentData().toInt());

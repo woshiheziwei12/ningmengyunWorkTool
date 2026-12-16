@@ -958,16 +958,6 @@ QWidget#mainShell QPushButton[functionCard="true"]:focus {
     border: 2px solid #42ae7d;
 }
 
-QWidget#mainShell QPushButton[functionCard="true"][planned="true"] {
-    background: #fbfcfc;
-    border: 1px dashed #d6dfda;
-}
-
-QWidget#mainShell QPushButton[functionCard="true"][planned="true"]:hover {
-    background: #ffffff;
-    border: 1px solid #b9c7c0;
-}
-
 QWidget#mainShell QLabel[cardTitle="true"] {
     color: #1c2822;
     font-size: 14px;

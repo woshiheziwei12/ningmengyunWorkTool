@@ -3,6 +3,7 @@
 #include <QStringList>
 #include <QVector>
 #include <functional>
+#include <memory>
 
 namespace DatabaseCleaner {
 enum class Target { Local, Server211 };
@@ -46,6 +47,8 @@ public:
 QString targetLabel(Target target, const QString& localInstance = QStringLiteral("."));
 bool isUserDatabase(const Database& database);
 QString dropSql(const Database& database);
+bool matchesLocalInstance(const QString& endpoint, const QString& host, const QString& instance);
+std::unique_ptr<Session> openLocalSession(const QString& endpoint);
 Catalog inspect(Target target, const QString& localInstance = QStringLiteral("."));
 // confirmed.databases contains only the explicitly selected databases.
 Result removeSelected(const Catalog& confirmed, const Cancel& cancel = {}, const Progress& progress = {});

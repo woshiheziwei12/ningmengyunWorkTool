@@ -34,6 +34,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
+#include <QUuid>
 #include <QVBoxLayout>
 
 namespace
@@ -44,6 +45,29 @@ constexpr int LocalQueryTimeoutMs = 30000;
 QJsonValue readResultField(const QJsonObject &object, const char *upper, const char *lower)
 {
     return object.contains(upper) ? object.value(upper) : object.value(lower);
+}
+
+QJsonObject importingRecordsResult(QNetworkReply *reply, const QString &environment, const QString &host)
+{
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (reply->error() == QNetworkReply::OperationCanceledError)
+        return LocalToolServer::error("read_timeout", QStringLiteral("查询处理中的账套超时，请重试。"));
+    if (status && status != 200)
+        return LocalToolServer::error("http_error", QStringLiteral("导账服务返回 HTTP %1。").arg(status));
+    if (reply->error() != QNetworkReply::NoError)
+        return LocalToolServer::error("connection_failed", reply->errorString());
+
+    const auto object = QJsonDocument::fromJson(reply->readAll()).object();
+    const auto data = readResultField(object, "Data", "data");
+    const auto ids = data.toArray();
+    if (!data.isArray() || readResultField(object, "Count", "count").toInt(-1) != ids.size())
+        return LocalToolServer::error("invalid_response", QStringLiteral("导账服务返回的数量或 importId 列表无效。"));
+    for (const auto &id : ids) {
+        if (QUuid(id.toString()).isNull())
+            return LocalToolServer::error("invalid_response", QStringLiteral("导账服务返回了无效的 importId。"));
+    }
+    return LocalToolServer::success({{"environment", environment}, {"importerAddress", host},
+                                     {"count", ids.size()}, {"importIds", ids}});
 }
 
 // The service enum uses 0 for failed and 1 for successful, including partial imports.
@@ -163,6 +187,28 @@ void ImportPackageUploadWidget::setupUi()
 
     hostLayout->addWidget(hostLabel);
     hostLayout->addWidget(m_pImporterHostCombo, 1);
+    auto *queryImporting = new QPushButton(QStringLiteral("查询处理中的账套"), this);
+    queryImporting->setObjectName("btnQueryImportingRecords");
+    hostLayout->addWidget(queryImporting);
+    connect(queryImporting, &QPushButton::clicked, this, [this, queryImporting]() {
+        const QString host = selectedImporterApiHost();
+        queryImporting->setEnabled(false);
+        queryImporting->setText(QStringLiteral("查询中…"));
+        queryImportingRecords(host, [this, queryImporting, host](const QJsonObject &response) {
+            queryImporting->setEnabled(true);
+            queryImporting->setText(QStringLiteral("查询处理中的账套"));
+            const QString prefix = QStringLiteral("[%1] %2  ").arg(QTime::currentTime().toString("HH:mm:ss"), host);
+            if (!response.value("ok").toBool()) {
+                appendLog(prefix + QStringLiteral("查询失败：") + response.value("error").toObject().value("message").toString());
+                return;
+            }
+            QStringList ids;
+            for (const auto &id : response.value("data").toObject().value("importIds").toArray())
+                ids.append(id.toString());
+            appendLog(prefix + (ids.isEmpty() ? QStringLiteral("当前实例没有正在处理的账套。")
+                : QStringLiteral("当前实例正在处理 %1 个账套（importId）\n%2").arg(ids.size()).arg(ids.join('\n'))));
+        });
+    });
     layout->addLayout(hostLayout);
 
     m_pDropLabel = new QLabel(QStringLiteral("将专业版账套数据 ZIP 压缩包拖入此处，系统会上传并返回导入任务 ID"), this);
@@ -267,13 +313,14 @@ void ImportPackageUploadWidget::handleLocalRequest(const QJsonObject &request, L
     const QString action = request.value("action").toString();
     const bool upload = action == "upload";
     const bool target = action == "target";
-    if (!upload && !target && action != "status") {
-        failure("unsupported_action", QStringLiteral("本机导账接口支持 target、upload 和 status。"));
+    if (!upload && !target && action != "status" && action != "importing") {
+        failure("unsupported_action", QStringLiteral("本机导账接口支持 target、upload、status 和 importing。"));
         return;
     }
     QStringList allowed{"protocolVersion", "action", "environment"};
     if (upload) allowed << "input" << "asName" << "asId" << "zipFileName" << "expectedImporter";
     if (action == "status") allowed << "importId";
+    if (action == "importing") allowed << "importerAddress";
     for (const auto &key : request.keys()) {
         if (!allowed.contains(key)) {
             failure("invalid_request", QStringLiteral("请求包含不支持的字段。"));
@@ -289,6 +336,16 @@ void ImportPackageUploadWidget::handleLocalRequest(const QJsonObject &request, L
     if (requested != active) {
         failure("environment_mismatch", QStringLiteral("工作助手登录环境与命令指定的环境不一致，请切换到目标环境后重试。"),
                 {{"requestedEnvironment", requested}, {"activeEnvironment", active}});
+        return;
+    }
+    if (action == "importing") {
+        const QString host = request.contains("importerAddress")
+            ? request.value("importerAddress").toString() : primaryProfessionalImporterHost();
+        if (host.isEmpty() || m_pImporterHostCombo->findData(host) < 0) {
+            failure("invalid_request", QStringLiteral("请选择当前环境下可用的导账服务地址。"));
+            return;
+        }
+        queryImportingRecords(host, std::move(reply));
         return;
     }
     if (target) {
@@ -358,6 +415,28 @@ void ImportPackageUploadWidget::handleLocalRequest(const QJsonObject &request, L
         return;
     }
     startResultQuery(importId, host, std::move(reply));
+}
+
+void ImportPackageUploadWidget::queryImportingRecords(const QString &host, LocalToolServer::Reply complete)
+{
+    QUrl url;
+    QString reason;
+    if (!lemoncofighelper::TryBuildUrl(host, QStringLiteral("/api/accimport/GetImportingRecords"), url, reason)) {
+        complete(LocalToolServer::error("importer_unavailable", QStringLiteral("导账服务地址无效。")));
+        return;
+    }
+    QNetworkRequest request(url);
+    request.setRawHeader("Accept", "application/json");
+    request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
+    const QString environment = lemoncofighelper::CurrentHttpEnvironment();
+    auto *reply = CHttpRequestHelper::networkManager()->get(request);
+    connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+    connect(reply, &QNetworkReply::finished, this, [reply, host, environment, complete]() {
+        complete(importingRecordsResult(reply, environment, host));
+    });
+    QTimer::singleShot(LocalQueryTimeoutMs, reply, [reply]() {
+        if (!reply->isFinished()) reply->abort();
+    });
 }
 
 void ImportPackageUploadWidget::startUpload(const QString &zipPath)

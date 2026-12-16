@@ -1,4 +1,5 @@
-﻿#include "Common/sessiontaskguard.h"
+﻿#include "WorkspaceArt.h"
+#include "Common/sessiontaskguard.h"
 #include "repairaccountsetwidget.h"
 #include "Common/repairinputfileutils.h"
 #include "subjectconflictdialog.h"
@@ -582,12 +583,12 @@ void RepairAccountSetWidget::fillTable()
         m_pAccountTable->setItem(i, 3, new QTableWidgetItem(
             QDir::toNativeSeparators(rootDir.relativeFilePath(displayPath))));
 
-        QTableWidgetItem *statusItem = new QTableWidgetItem(info.status);
+        QTableWidgetItem *statusItem = new WorkspaceArt::StatusItem(info.status);
         const bool noSiblingDuplicate = m_siblingNameRepairOnly
             && info.status == QStringLiteral("未发现同级科目重名");
-        statusItem->setForeground(info.valid
-            ? QColor(110, 224, 177)
-            : noSiblingDuplicate ? QColor(156, 171, 194) : QColor(255, 139, 162));
+        statusItem->setData(WorkspaceArt::StatusItem::ToneRole, info.valid
+            ? WorkspaceArt::StatusItem::Success
+            : noSiblingDuplicate ? WorkspaceArt::StatusItem::Muted : WorkspaceArt::StatusItem::Error);
         m_pAccountTable->setItem(i, 4, statusItem);
     }
 
@@ -1408,7 +1409,7 @@ void RepairAccountSetWidget::runRepairPipeline()
             if (statusItem)
             {
                 statusItem->setText(step);
-                statusItem->setForeground(QColor(124, 189, 255));
+                statusItem->setData(WorkspaceArt::StatusItem::ToneRole, WorkspaceArt::StatusItem::Progress);
             }
             if (m_pDropLabel)
                 m_pDropLabel->setText(text);
@@ -1447,7 +1448,7 @@ void RepairAccountSetWidget::runRepairPipeline()
                 if (statusItem)
                 {
                     statusItem->setText(m_accountSetList[row].status);
-                    statusItem->setForeground(QColor(156, 171, 194));
+                    statusItem->setData(WorkspaceArt::StatusItem::ToneRole, WorkspaceArt::StatusItem::Muted);
                 }
                 continue;
             }
@@ -1473,7 +1474,7 @@ void RepairAccountSetWidget::runRepairPipeline()
             if (statusItem)
             {
                 statusItem->setText(m_accountSetList[row].status);
-                statusItem->setForeground(QColor(255, 139, 162));
+                statusItem->setData(WorkspaceArt::StatusItem::ToneRole, WorkspaceArt::StatusItem::Error);
             }
             AppLogger::error(QStringLiteral("\u4fee\u590d\u8d26\u5957\u6d41\u6c34\u7ebf\u5931\u8d25 asName=%1 error=%2")
                 .arg(info.asName, errorMessage));
@@ -1490,7 +1491,7 @@ void RepairAccountSetWidget::runRepairPipeline()
         {
             statusItem->setText(m_accountSetList[row].status);
             statusItem->setToolTip(m_accountSetList[row].status);
-            statusItem->setForeground(QColor(110, 224, 177));
+            statusItem->setData(WorkspaceArt::StatusItem::ToneRole, WorkspaceArt::StatusItem::Success);
         }
         AppLogger::operation(QStringLiteral("\u4fee\u590d\u8d26\u5957\u6d41\u6c34\u7ebf\u6210\u529f asName=%1 conflicts=%2 renamed=%3 missingAa=%4 appendedAa=%5 removedBalances=%6 output=%7")
             .arg(info.asName)
@@ -1745,9 +1746,9 @@ void RepairAccountSetWidget::onRepairClicked()
         if (statusItem)
         {
             statusItem->setText(m_accountSetList[row].status);
-            statusItem->setForeground(m_accountSetList[row].status == QStringLiteral("\u5df2\u4fee\u590d")
-                ? QColor(110, 224, 177)
-                : QColor(255, 139, 162));
+            statusItem->setData(WorkspaceArt::StatusItem::ToneRole, m_accountSetList[row].status == QStringLiteral("\u5df2\u4fee\u590d")
+                ? WorkspaceArt::StatusItem::Success
+                : WorkspaceArt::StatusItem::Error);
         }
     }
 

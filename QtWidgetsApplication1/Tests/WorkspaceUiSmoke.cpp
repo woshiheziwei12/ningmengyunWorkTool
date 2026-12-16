@@ -1,9 +1,12 @@
-﻿#include <QtWidgets>
+#include <QtWidgets>
 #include <QStandardPaths>
 #include <cstdio>
 // This offline harness can inspect navigation without adding a login bypass to the app.
 #include "QtWidgetsApplication1.h"
 #include "functionselectwidget.h"
+#include "DailyReading.h"
+#include "AppVersion.h"
+#include "WorkspaceArt.h"
 #include "lemoncofighelper.h"
 #include "deleteaccountsetwidget.h"
 #include "backupaccountsetwidget.h"
@@ -11,6 +14,8 @@
 #include "Common/globaldata.h"
 #include "Common/LocalToolEndpoint.h"
 #include "Common/LocalSqlInstances.h"
+#include "Common/BakBackupRestorer.h"
+#include "Common/PlatformBackupRestore.h"
 #include "Common/repairpathsettings.h"
 #include "Common/WecomDocumentData.h"
 #include "Common/WecomLocalServer.h"
@@ -24,6 +29,7 @@ void runBakRestoreTests();
 void runRestoreCompatibilityTests();
 void runDatabaseCleanerTests();
 void runDatabaseCleanupWidgetTests();
+void runCloudBackupRestoreTests();
 int runWorkspaceExitTest(const QString &scenario);
 
 static void require(bool condition, const char *message)
@@ -58,6 +64,60 @@ static QJsonObject queryWorkspacePipe(const QString &endpoint, const QJsonObject
     }
     require(response.endsWith('\n'), "workspace test pipe replies with a complete frame");
     return QJsonDocument::fromJson(response).object();
+}
+
+static void verifyImportingRecords(QWidget *page)
+{
+    auto *hosts = page->findChild<QComboBox*>("comboProfessionalImporterHost");
+    auto *button = page->findChild<QPushButton*>("btnQueryImportingRecords");
+    auto *log = page->findChild<QTextEdit*>("importPackageUploadLog");
+    require(hosts && button && log, "importing records controls exist");
+
+    QTcpServer server;
+    require(server.listen(QHostAddress::LocalHost), "loopback importer listens");
+    const QString address = QString("http://127.0.0.1:%1").arg(server.serverPort());
+    const QJsonArray ids{QUuid::createUuid().toString(QUuid::WithoutBraces), QUuid::createUuid().toString(QUuid::WithoutBraces)};
+    QJsonObject body{{"Count", 2}, {"Data", ids}};
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+        auto *socket = server.nextPendingConnection();
+        QObject::connect(socket, &QTcpSocket::readyRead, socket, [socket, &body]() {
+            if (!socket->peek(socket->bytesAvailable()).contains("\r\n\r\n")) return;
+            const auto headers = socket->readAll().toLower();
+            require(headers.startsWith("get /api/accimport/getimportingrecords http/") &&
+                !headers.contains("\r\nauthorization:") && !headers.contains("\r\ncookie:"), "anonymous records GET");
+            const auto json = QJsonDocument(body).toJson(QJsonDocument::Compact);
+            socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                + QByteArray::number(json.size()) + "\r\n\r\n" + json);
+            socket->disconnectFromHost();
+        });
+    });
+    const int original = hosts->currentIndex();
+    hosts->addItem(address, address);
+    hosts->setCurrentIndex(hosts->count() - 1);
+    button->click();
+    QElapsedTimer timer;
+    timer.start();
+    while (!button->isEnabled() && timer.elapsed() < 5000) {
+        QApplication::processEvents();
+        QThread::msleep(1);
+    }
+    const QString result = log->toPlainText();
+    require(result.contains(address) && result.contains(ids.at(0).toString() + "\n" + ids.at(1).toString()),
+        "button displays both import IDs from the selected host");
+
+    const QString endpoint = LocalToolEndpoint::name("Packages") + ".test." + QString::number(QCoreApplication::applicationPid());
+    const QJsonObject request{{"protocolVersion", LocalToolEndpoint::ProtocolVersion}, {"action", "importing"},
+        {"environment", lemoncofighelper::CurrentHttpEnvironment()}, {"importerAddress", address}};
+    body = {{"Count", 0}, {"Data", QJsonArray{}}};
+    const auto empty = queryWorkspacePipe(endpoint, request).value("data").toObject();
+    require(empty.value("count") == QJsonValue(0) && empty.value("importIds") == QJsonValue(QJsonArray{}),
+        "CLI bridge returns an empty snapshot");
+    body.remove("Data");
+    require(queryWorkspacePipe(endpoint, request).value("error").toObject().value("code") == "invalid_response",
+        "malformed response cannot appear as an idle service");
+    hosts->removeItem(hosts->currentIndex());
+    hosts->setCurrentIndex(original);
+    log->clear();
 }
 
 // Exercises the live workbench session with synthetic values only.
@@ -100,9 +160,55 @@ static void verifyDesktopCookie(QtWidgetsApplication1 &window, GlobalData &data)
     data.m_strNingMengCookie.clear();
 }
 
+void runJinsuiRestoreTests(const QString& output);
+
+// Opt-in integration on a local instance. Inspect only unless the caller
+// explicitly passes the expected ordered list of new business databases.
+static int checkQiyou(const QStringList& args)
+{
+    require(args.size() == 4 || args.size() == 6, "Qiyou instance, input and optional --restore-new names");
+    T3SqlConnection db;
+    db.server = args.at(2);
+    require(LocalSqlInstances::isLocalEndpoint(db.server), "Qiyou local instance");
+    db.driver = T3BackupRestorer::availableDrivers().value(0);
+    const auto log = [](const QString& s) { qInfo().noquote() << s; };
+    auto batch = BakBackupRestorer::readQiyou({db}, args[3], {}, {}, log);
+    require(batch.error.isEmpty() && !batch.entries.isEmpty(), qPrintable(batch.error));
+    batch = BakBackupRestorer::validateTarget(batch, db, {}, {}, log);
+    require(batch.error.isEmpty(), qPrintable(batch.error));
+    QStringList names;
+    QVector<BakRestoreSelection> selected;
+    for (const auto& entry : batch.entries) {
+        const auto name = entry.analysis.sets.value(0).databaseName;
+        qInfo() << entry.qiyouFileName << name << BakBackupRestorer::sourceVersionText(entry) << entry.analysis.error;
+        require(entry.analysis.success && !entry.qiyouFileName.isEmpty(), "Qiyou backup header and compatibility");
+        selected.append({names.size(), name});
+        names.append(name);
+    }
+    if (args.size() == 4) return 0;
+    const bool repeat = args.at(4) == "--verify-repeat";
+    require((repeat || args.at(4) == "--restore-new") && names == args.at(5).split(','), "exact Qiyou database list");
+    const auto restored = BakBackupRestorer::restore(db, batch, selected, {}, {}, {}, log);
+    require(restored.error.isEmpty() && restored.items.size() == names.size(), qPrintable(restored.error));
+    for (const auto& item : restored.items) {
+        require(item.success && item.databaseRestored != repeat, qPrintable(item.error));
+        QString error;
+        const auto rows = PlatformBackupRestore::verify("qiyou3e", db, item.database, &error);
+        require(error.isEmpty() && rows.size() == 1, qPrintable(error));
+        qInfo() << "Verified picker" << rows;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
+    app.setApplicationVersion(QStringLiteral(LEMON_VERSION_STRING));
+    if (app.arguments().value(1) == "--qiyou") {
+        QStandardPaths::setTestModeEnabled(true);
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        return checkQiyou(app.arguments());
+    }
     if (argc == 3 && QString::fromLocal8Bit(argv[1]) == "--exit-test")
         return runWorkspaceExitTest(QString::fromLocal8Bit(argv[2]));
     require(argc == 2, "screenshot directory argument");
@@ -114,6 +220,9 @@ int main(int argc, char **argv)
     RepairPathSettings::setInputDir(output + "/sample-input");
     RepairPathSettings::setOutputDir(output + "/sample-output");
     QDir().mkpath(RepairPathSettings::inputDir());
+    if (qEnvironmentVariable("JINSUI_ONLY") == "1") { runJinsuiRestoreTests(output); return 0; }
+    runCloudBackupRestoreTests();
+    if (qEnvironmentVariable("CLOUD_RESTORE_ONLY") == "1") return 0;
     runBakRestoreTests();
     if (qEnvironmentVariable("BAK_RESTORE_ONLY") == "1") return 0;
     runRestoreCompatibilityTests();
@@ -121,6 +230,8 @@ int main(int argc, char **argv)
     runSqlInstanceTests();
     runDatabaseCleanerTests();
     runDatabaseCleanupWidgetTests();
+    QSettings savedTheme(QSettings::defaultFormat(), QSettings::UserScope, "LemonCloud", "LemonWorkTool");
+    savedTheme.setValue("workspace/theme", "rose");
     GlobalData data;
     data.m_strUserName = QStringLiteral("界面预览");
     QtWidgetsApplication1 window(&data);
@@ -132,6 +243,87 @@ int main(int argc, char **argv)
     const auto status = queryWorkspacePipe(WecomLocalServer::defaultServerName(),
         {{"protocolVersion", LocalToolEndpoint::ProtocolVersion}, {"action", "status"}});
     require(status.value("ok").toBool(), "workspace serves structured status");
+    const auto capturePipe = LocalToolEndpoint::name("Capture") + ".test." + QString::number(QCoreApplication::applicationPid());
+    auto captureRequest = [&](const QJsonObject &payload) { return queryWorkspacePipe(capturePipe, payload); };
+    const auto captureStatus = captureRequest({{"protocolVersion",1},{"action","status"}});
+    require(captureStatus["data"].toObject()["state"]=="idle", "capture pipe starts idle");
+    const QJsonObject available{{"protocolVersion",1},{"action","available"}};
+    auto openCapture = [&] {
+        require(QMetaObject::invokeMethod(&window, "onFunctionSelected", Qt::DirectConnection, Q_ARG(int, 31)), "open capture from desktop");
+    };
+    openCapture();
+    require(captureRequest(available)["data"].toObject()["restore"].toBool() &&
+            captureRequest(available)["data"].toObject().isEmpty(), "restore idle tray window once");
+    require(!captureRequest({{"protocolVersion",1},{"action","start"},{"pid",int(QCoreApplication::applicationPid())},{"seconds",60}})["ok"].toBool(), "reject legacy timed requests instead of silently extending them");
+    require(!captureRequest({{"protocolVersion",1},{"action","export"},{"id","../test"}})["ok"].toBool(), "capture rejects paths");
+    auto started = captureRequest({{"protocolVersion",1},{"action","start"},{"pid",int(QCoreApplication::applicationPid())}})["data"].toObject();
+    require(!started.contains("seconds") && !started.contains("remaining") && !started["id"].toString().isEmpty(), "capture has no deadline");
+    auto offer=captureRequest(available)["data"].toObject();
+    require(offer["id"]==started["id"] && offer["state"]=="starting" && !offer["birth"].toString().isEmpty(),"existing window starts without a second prompt");
+    require(captureRequest(available)["data"].toObject().isEmpty(),"second window cannot claim request");
+    const auto sameTarget=captureRequest({{"protocolVersion",1},{"action","start"},{"pid",int(QCoreApplication::applicationPid())}})["data"].toObject();
+    require(sameTarget["id"]==started["id"] && sameTarget["reused"].toBool(),"retry reuses active ticket");
+    const QJsonObject exportActive{{"protocolVersion",1},{"action","export"},{"id",started["id"]}};
+    require(!captureRequest(exportActive)["ok"].toBool(),"waiting request has no live result");
+    const QDir archive(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)+"/LemonCapture/History");
+    require(QStandardPaths::isTestModeEnabled() && archive.mkpath("."),"isolated capture history");
+    const QString stem=started["id"].toString();
+    QFile pending(archive.filePath("ai-"+stem+".json.tmp"));
+    require(pending.open(QIODevice::NewOnly|QIODevice::WriteOnly),"new active capture fixture");
+    const QByteArray first="[{\"Status\":200}";
+    pending.write(first+",\n{\"Sta"); pending.flush();
+    const QJsonObject heartbeat{{"protocolVersion",1},{"action","progress"},{"id",started["id"]},{"state","running"},{"count",1},
+        {"bytes",QString::number(first.size())}};
+    openCapture();
+    const auto restoreRunning = captureRequest(heartbeat)["data"].toObject();
+    require(restoreRunning["restore"].toBool() && !restoreRunning["stop"].toBool(),"restore tray window without stopping capture");
+    auto liveFile=captureRequest(exportActive)["data"].toObject();
+    QFile snapshot(liveFile["file"].toString());
+    require(liveFile["source"]=="live" && snapshot.open(QIODevice::ReadOnly) && snapshot.readAll()==first+"]","read only complete live records");
+    snapshot.close();
+    require(captureRequest(exportActive)["data"].toObject()["file"]==liveFile["file"],"reuse one snapshot path");
+    require(captureRequest({{"protocolVersion",1},{"action","stop"},{"id",started["id"]}})["ok"].toBool(), "cancel AI capture");
+    require(captureRequest(heartbeat)["data"].toObject()["stop"].toBool(),"stop reaches existing helper");
+    require(!captureRequest(exportActive)["ok"].toBool(),"stop disables further live reads");
+    captureRequest({{"protocolVersion",1},{"action","progress"},{"id",started["id"]},{"state","completed"},{"count",1}});
+    pending.close();pending.remove();snapshot.remove();
+    const QJsonObject restart{{"protocolVersion",1},{"action","start"},{"pid",int(QCoreApplication::applicationPid())}};
+    started = captureRequest(restart)["data"].toObject();
+    require(started["id"].toString()!=stem && captureRequest(available)["data"].toObject()["id"]==started["id"], "same helper accepts new session after stop");
+    captureRequest({{"protocolVersion",1},{"action","progress"},{"id",started["id"]},{"state","completed"},{"count",0}});
+    started = captureRequest(restart)["data"].toObject();
+    require(captureRequest({{"protocolVersion",1},{"action","stop"},{"id",started["id"]}})["ok"].toBool() &&
+        captureRequest(available)["data"].toObject().isEmpty(), "stop before claim prevents capture");
+    captureRequest(restart);
+    captureRequest({{"protocolVersion",1},{"action","available"},{"busy",true}});
+    require(captureRequest({{"protocolVersion",1},{"action","status"}})["data"].toObject()["state"]=="cancelled", "manual capture blocks assisted capture");
+    captureRequest(restart);
+    captureRequest(available);
+    captureRequest({{"protocolVersion",1},{"action","available"},{"idle",true}});
+    require(captureRequest({{"protocolVersion",1},{"action","status"}})["data"].toObject()["state"]=="disconnected", "idle helper recovers from missing completion");
+    started=captureRequest(restart)["data"].toObject();
+    require(started["state"]=="opening","new capture after dropped report");
+    captureRequest({{"protocolVersion",1},{"action","stop"},{"id",started["id"]}});
+    const QString recent=QUuid::createUuid().toString(QUuid::Id128);
+    const QString expired=QUuid::createUuid().toString(QUuid::Id128);
+    auto fixture=[&](QString name, int days) {
+        QFile f(archive.filePath(name));
+        require(f.open(QIODevice::WriteOnly|QIODevice::NewOnly),"new history fixture");
+        f.write("[]"); f.flush();
+        require(f.setFileTime(QDateTime::currentDateTimeUtc().addDays(-days),QFileDevice::FileModificationTime),"age fixture");
+    };
+    fixture("manual-"+recent+".json",6); fixture("ai-"+expired+".json",8); fixture(expired+".json",8);
+    captureRequest({{"protocolVersion",1},{"action","history"}});
+    require(!archive.exists("ai-"+expired+".json") && archive.exists(expired+".json"),"remove only expired managed exports");
+    require(captureRequest({{"protocolVersion",1},{"action","export"},{"id",recent}})["ok"].toBool(),"resolve recent export");
+    QFile::remove(archive.filePath("manual-"+recent+".json")); QFile::remove(archive.filePath(expired+".json"));
+    const auto diagnostics = LocalToolEndpoint::name("Diagnostics") + ".test." + QString::number(QCoreApplication::applicationPid());
+    const auto settings = queryWorkspacePipe(diagnostics, {{"protocolVersion",1},{"action","status"}});
+    require(settings["ok"].toBool() && settings["data"].toObject().keys() == QStringList{"configured"},
+            "diagnostics pipe discloses configuration status only");
+    const auto unsafe = queryWorkspacePipe(diagnostics, {{"protocolVersion",1},{"action","download"},
+        {"importId","example"},{"origin","https://invalid.example"}});
+    require(unsafe["error"].toObject()["code"] == "invalid_request", "diagnostics pipe rejects host overrides");
     require(!window.findChild<QWidget*>("wecomDocumentPage"), "status does not instantiate document page or browser");
     verifyDesktopCookie(window, data);
     auto capture = [&](const QString &name) {
@@ -141,11 +333,73 @@ int main(int argc, char **argv)
     auto *catalog = window.findChild<FunctionSelectWidget*>();
     auto *mainStack = window.findChild<QStackedWidget*>("mainStack");
     require(catalog, "catalog exists");
+    auto *storyTitle = catalog->findChild<QLabel*>("labelFuncTitle");
+    auto *storyText = catalog->findChild<QLabel*>("workspaceSummary");
+    auto *homeSearch = catalog->findChild<QLineEdit*>("toolSearch0");
+    require(storyTitle && storyText && homeSearch, "daily reading and search on home page");
+    QSet<QString> readings;
+    for (int day = 0; day < 100; ++day) {
+        const auto story = DailyReading::forDate(QDate(2023, 12, 26).addDays(day));
+        require(!story.title.isEmpty() && !story.text.isEmpty(), "daily reading has title and body");
+        readings.insert(story.text);
+    }
+    require(readings.size() == 100, "distinct daily readings across New Year and leap day");
+    auto checkReading = [&]() {
+        const auto today = DailyReading::forDate(QDate::currentDate());
+        require(storyTitle->text() == today.title && storyText->text().remove('\n') == today.text,
+            "workspace shows today's reading across themes and sizes");
+        require(storyText->width() == homeSearch->width()
+            && storyText->heightForWidth(storyText->width()) <= storyText->height()
+            && storyTitle->geometry().bottom() < storyText->y()
+            && storyText->geometry().bottom() < homeSearch->y(), "daily text fits above search");
+    };
     require(catalog->findChildren<QPushButton*>(QString(), Qt::FindDirectChildrenOnly).isEmpty(),
         "all cards owned by category canvases, no floating cards");
+    auto *theme = window.findChild<QPushButton*>("btnTheme");
+    require(theme && theme->menu() && theme->menu()->actions().size() == 3, "three workspace themes");
+    require(theme->text().contains(QStringLiteral("少女公主")), "window restores saved theme on launch");
+    auto switchTheme = [&](int index) {
+        auto *action = theme->menu()->actions().at(index);
+        action->trigger();
+        settle();
+        require(action->isChecked() && theme->text().endsWith(action->text())
+            && window.property("workspaceTheme").toInt() == index, "theme applied in place");
+        QSettings settings(QSettings::defaultFormat(), QSettings::UserScope, "LemonCloud", "LemonWorkTool");
+        require(settings.value("workspace/theme").toString() == QStringList{"jade", "orbit", "rose"}.at(index),
+            "theme persisted to isolated settings");
+    };
+    for (int index : {0, 2, 1}) {
+        window.resize(1240, 780);
+        switchTheme(index);
+        capture(QString("home-%1").arg(index));
+        checkReading();
+        auto *last = catalog->findChild<QPushButton*>("categoryCard5");
+        require(last && last->isVisible() && last->mapTo(&window, last->rect().bottomRight()).y() < window.height(),
+            "all five categories visible at default size");
+        window.resize(800, 480);
+        capture(QString("compact-%1").arg(index));
+        checkReading();
+        for (auto *card : catalog->findChildren<QPushButton*>()) {
+            if (card->property("quickAccess").toBool())
+                require(card->isVisible() && card->mapTo(&window, card->rect().bottomRight()).y() < window.height(),
+                    "all shortcuts fit in compact workspace");
+        }
+        require(window.size() == QSize(800, 480), "themes support compact navigation");
+        window.resize(1440, 960);
+    }
+    require(!window.styleSheet().contains('@') && !QPixmap(":/Resource/Images/chevron-ice.xpm").isNull()
+        && !QPixmap(":/Resource/Images/chevron-plum.xpm").isNull(), "stylesheet resolved and native chevrons available");
+    auto *menu = theme->menu();
+    menu->setAttribute(Qt::WA_DontShowOnScreen);
+    menu->popup(theme->mapToGlobal(QPoint(0, theme->height())));
+    settle();
+    require(menu->grab().save(output + "/theme-menu.png"), "save theme menu");
+    menu->hide();
     capture("00-workspace");
     QSet<int> ids;
-    const int counts[] = {0, 4, 6, 5, 5, 3};
+    const int counts[] = {0, 5, 7, 5, 4, 5};
+    require(FunctionSelectWidget::categoryForFunction(32) == 1, "cloud restore under cloud accounts");
+    require(FunctionSelectWidget::categoryForFunction(31)==5, "capture under query and sessions");
     auto *pages = catalog->findChild<QStackedWidget*>("categoryPages");
     for (int category = 1; category <= 5; ++category) {
         window.findChild<QPushButton*>(QString("navCategory%1").arg(category))->click();
@@ -156,6 +410,12 @@ int main(int argc, char **argv)
             const int id = button->property("functionId").toInt();
             if (!id) continue;
             require(FunctionSelectWidget::categoryForFunction(id) == category, "tool in correct category");
+            if (id == 32) {
+                bool mentionsZip = false;
+                for (auto *label : button->findChildren<QLabel*>())
+                    if (label->property("cardDescription").toBool()) mentionsZip = label->text().contains("ZIP");
+                require(mentionsZip, "cloud restore card describes ZIP instead of local database formats");
+            }
             require(!ids.contains(id), "no duplicate category entry");
             ids.insert(id);
             ++count;
@@ -163,7 +423,7 @@ int main(int argc, char **argv)
         require(count == counts[category], "expected category tool count");
         capture(QString("0%1-category").arg(category));
     }
-    require(ids.size() == 23, "23 entries including Wecom document reader");
+    require(ids.size() == 26 && ids.contains(30) && ids.contains(31) && ids.contains(32) && !ids.contains(4), "26 tools including cloud restore");
     require(ids.contains(20) && !ids.contains(19) && !ids.contains(22) && !ids.contains(25)
         && !ids.contains(26) && !ids.contains(27), "old restore cards merged into a single entry");
     window.findChild<QPushButton*>("btnSidebarHome")->click();
@@ -179,7 +439,11 @@ int main(int argc, char **argv)
         }
     require(matches == 2, "global search finds JSON query and Wecom JSON export");
     capture("06-search");
-    search->setText("no-such-tool-982734");
+    switchTheme(2);
+    require(search->text() == "json" && catalog->currentCategory() == 0, "theme retains query");
+    capture("rose-search");
+    switchTheme(1);
+    search->setText(QStringLiteral("截取指定年度数据"));
     settle();
     require(pages->currentWidget()->findChild<QLabel*>("emptySearchState")->isVisible(), "empty search feedback");
     search->clear();
@@ -191,23 +455,58 @@ int main(int argc, char **argv)
     window.findChild<QPushButton*>("navCategory2")->click();
     require(categorySearch->text() == QStringLiteral("空"), "category search preserved on return");
     categorySearch->clear();
-    window.findChild<QPushButton*>("btnSidebarHome")->click();
+    window.findChild<QPushButton*>("btnHeaderBack")->click();
+    require(catalog->currentCategory() == 0, "top bar returns to dashboard");
     catalog->findChild<QPushButton*>("btnBackupRestoreShortcut")->click();
     require(mainStack->currentWidget() != catalog, "dashboard shortcut opens tool");
     auto *backPage = qobject_cast<QScrollArea*>(mainStack->currentWidget())->widget();
+    switchTheme(0);
+    capture("jade-restore");
+    switchTheme(2);
+    require(qobject_cast<QScrollArea*>(mainStack->currentWidget())->widget() == backPage, "theme retains tool instance");
+    capture("rose-restore");
+    switchTheme(1);
     require(QMetaObject::invokeMethod(backPage, "backToMain"), "tool back signal connected");
     require(catalog->currentCategory() == 4 && mainStack->currentWidget() == catalog,
         "shortcut returns to owning category");
 
     // Local page navigation: no processing, clipboard access, upload, deletion or cloud requests.
-    for (int id : {3, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28}) {
+    for (int id : {3, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30}) {
         require(QMetaObject::invokeMethod(&window, "onFunctionSelected", Qt::DirectConnection, Q_ARG(int, id)), "open tool route");
         settle();
         auto *scroll = qobject_cast<QScrollArea*>(mainStack->currentWidget());
         require(scroll && scroll->widget(), "tool page has scrolling container");
+        if (id == 10) verifyImportingRecords(scroll->widget());
+        if (id == 30) {
+            auto *secret = scroll->widget()->findChild<QLineEdit*>("diagnosticsPassword");
+            require(secret && secret->echoMode() == QLineEdit::Password && secret->text().isEmpty(),
+                    "saved diagnostic credentials never populate password field");
+        }
+        if (id == 29) {
+            require(scroll->widget()->findChild<QPushButton*>("btnConvertCounterparty")
+                && scroll->widget()->findChild<QTextEdit*>("counterpartyConversionLog"), "counterparty conversion page wired");
+            scroll->widget()->setProperty("sessionBusyCounterpartyConversion", true);
+            require(window.hasActiveTasks(), "counterparty conversion blocks environment switching while active");
+            scroll->widget()->setProperty("sessionBusyCounterpartyConversion", false);
+        }
         if (id == 20) {
             auto* software = scroll->widget()->findChild<QComboBox*>("restoreSoftware");
             require(software && software->currentData().toInt() == 19, "reopening unified entry preserves selected software");
+            software->setCurrentIndex(software->findData(33));
+            settle();
+            auto* lixin = scroll->widget()->findChild<QWidget*>("lixinRestorePage");
+            require(lixin && lixin->findChild<QPushButton*>("lixinConvert"), "Lixin MDB converter available");
+            lixin->setProperty("sessionBusyLixin", true);
+            require(!software->isEnabled() && window.hasActiveTasks(), "Lixin conversion blocks switching");
+            lixin->setProperty("sessionBusyLixin", false);
+            capture("tool-lixin");
+            software->setCurrentIndex(software->findData(34));
+            settle();
+            auto* qiyou = scroll->widget()->findChild<QWidget*>("qiyouRestorePage");
+            auto* local = qiyou ? qiyou->findChild<QComboBox*>("bakTargetServer") : nullptr;
+            require(local && local->property("localOnly").toBool() && local->findData("192.168.1.211") < 0,
+                    "Qiyou restores locally only");
+            capture("tool-qiyou");
             require(software->findData(28) >= 0, "XinZhongDa is available in unified restore entry");
             software->setCurrentIndex(software->findData(28));
             settle();
@@ -247,7 +546,7 @@ int main(int argc, char **argv)
         settle();
         require(window.width() == 800 && window.height() == 480, "tool does not force oversized window");
         require(scroll->widget()->size().height() >= scroll->viewport()->height(), "small window content accessible");
-        if (id == 8 || id == 18 || id == 19 || id == 20 || id == 21 || id == 22 || id == 23 || id == 24 || id == 25 || id == 26 || id == 27 || id == 28) capture(QString("small-%1").arg(id));
+        if (id == 8 || id == 18 || id == 19 || id == 20 || id == 21 || id == 22 || id == 23 || id == 24 || id == 25 || id == 26 || id == 27 || id == 28 || id == 29) capture(QString("small-%1").arg(id));
         if (id == 28) {
             auto *selector = scroll->widget()->findChild<QComboBox*>("wecomDocumentSelector");
             require(selector && selector->count() > 0, "document dropdown starts with a saved choice");
@@ -308,16 +607,17 @@ int main(int argc, char **argv)
         capture("tool-24"); window.resize(800, 480); capture("small-24"); window.resize(1440, 960);
     }
     // Cloud tables are instantiated directly so that loadAccountSetList never issues a request.
-    for (int id : {1, 2}) {
+    for (int id : {1, 2, 32}) {
         QWidget *page = id == 1 ? static_cast<QWidget*>(new DeleteAccountSetWidget(&data, &window))
-            : static_cast<QWidget*>(new BackupAccountSetWidget(&data, &window));
+            : static_cast<QWidget*>(new BackupAccountSetWidget(&data, &window, id == 32));
         window.findChild<QPushButton*>("navCategory1")->click();
         auto *scroll = new QScrollArea(mainStack);
         scroll->setWidgetResizable(true);
         scroll->setWidget(page);
         mainStack->addWidget(scroll);
         mainStack->setCurrentWidget(scroll);
-        window.findChild<QLabel*>("headerTitle")->setText(id == 1 ? QStringLiteral("删除账套") : QStringLiteral("备份下载"));
+        window.findChild<QLabel*>("headerTitle")->setText(id == 1 ? QStringLiteral("删除账套") :
+            id == 32 ? QStringLiteral("恢复为新账套") : QStringLiteral("备份下载"));
         window.findChild<QLabel*>("headerSubtitle")->setText(QStringLiteral("界面预览 · 示例数据"));
         auto *table = page->findChild<QTableWidget*>("accountTable");
         require(table, "cloud account table exists");
@@ -332,6 +632,14 @@ int main(int argc, char **argv)
                 table->setItem(row, col, new QTableWidgetItem(col == 1
                     ? QStringLiteral("示例账套 %1").arg(row + 1) : QStringLiteral("—")));
         capture(QString("tool-%1").arg(id, 2, 10, QLatin1Char('0')));
+        if (id == 32) {
+            require(table->selectionMode() == QAbstractItemView::SingleSelection && table->isColumnHidden(0),
+                "restore uses one staging account");
+            require(page->findChild<QPushButton*>("btnRestoreAsNew")->isVisible(), "cloud restore action visible");
+            table->selectRow(1);
+            require(table->selectionModel()->selectedRows(1).size() == 1, "single row is actionable");
+            continue;
+        }
         cloudPages->setCurrentIndex(2);
         auto *resultTable = page->findChild<QTableWidget*>("resultTable");
         require(resultTable && resultTable->isVisible(), "result table visible");
@@ -340,6 +648,17 @@ int main(int argc, char **argv)
         resultTable->setItem(0, 1, new QTableWidgetItem(QStringLiteral("示例状态")));
         resultTable->setItem(0, 2, new QTableWidgetItem(QStringLiteral("仅验证页面布局，未执行业务操作")));
         capture(QString("result-%1").arg(id));
+        if (id == 2) {
+            auto *statusItem = new WorkspaceArt::StatusItem(QStringLiteral("成功"));
+            statusItem->setData(WorkspaceArt::StatusItem::ToneRole, WorkspaceArt::StatusItem::Success);
+            resultTable->setItem(0, 1, statusItem);
+            const QColor original = statusItem->foreground().color();
+            switchTheme(2);
+            require(original != statusItem->foreground().color(), "existing table status responds to theme");
+            capture("rose-result");
+            switchTheme(1);
+            require(statusItem->foreground().color() == original, "restores table foreground");
+        }
     }
     SubjectConflict conflict;
     conflict.acctCode = "1001";
@@ -401,6 +720,6 @@ int main(int argc, char **argv)
     }
     fprintf(stdout, "PASS: workspace API auto-start, lazy browser, and fixed document status after switching tables.\n");
     fprintf(stdout, "PASS: environment palette/menu/icon, task guard, close-to-tray and restore.\n");
-    fprintf(stdout, "PASS: 23 tool entries, 5 categories, search, 18 local routes, mocked balance page and 5 restore aliases, category return, small windows, cloud tables and dialog.\n");
+    fprintf(stdout, "PASS: 26 tool entries, 5 categories, search, 20 local routes, mocked balance page and 5 restore aliases, category return, small windows, cloud tables and dialog.\n");
     return 0;
 }

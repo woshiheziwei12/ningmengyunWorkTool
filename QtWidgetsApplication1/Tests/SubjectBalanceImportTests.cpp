@@ -1,4 +1,5 @@
-﻿#include <QtTest>
+﻿#include "WorkspaceArt.h"
+#include <QtTest>
 #include <QtWidgets>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -45,6 +46,7 @@ public:
     QList<QByteArray> requests;
     std::function<QByteArray(const QByteArray&)> response;
     int httpStatus = 200;
+    QByteArray responseHeaders;
     FakeServer() {
         connect(this, &QTcpServer::newConnection, this, [this]() {
             while (hasPendingConnections()) {
@@ -63,7 +65,7 @@ public:
                     requests.append(data);
                     if (!response) return;
                     const QByteArray body = response(data);
-                    socket->write("HTTP/1.1 " + QByteArray::number(httpStatus) + " Test\r\nContent-Type: application/json\r\nContent-Length: "
+                    socket->write("HTTP/1.1 " + QByteArray::number(httpStatus) + " Test\r\n" + responseHeaders + "Content-Type: application/json\r\nContent-Length: "
                         + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
                     socket->disconnectFromHost();
                 });
@@ -523,8 +525,7 @@ private slots:
         BalanceImportRequirements requirements(nullptr, m_temp.filePath("requirements"));
         prepareRequirements(requirements, rulesServer);
         SubjectBalanceImportWidget widget(&global, nullptr, m_temp.filePath("search-history.json"), &requirements);
-        QFile theme(":/Resource/qss/workspace.css"); QVERIFY(theme.open(QIODevice::ReadOnly));
-        widget.setStyleSheet(QString::fromUtf8(theme.readAll()));
+        widget.setStyleSheet(WorkspaceArt::defaultStyleSheet());
         widget.setAttribute(Qt::WA_DontShowOnScreen);
         widget.resize(900, 850); widget.show();
         auto *combo = widget.findChild<QComboBox*>("balanceSoftware");
@@ -916,6 +917,83 @@ private slots:
         QVERIFY2(qAbs(actual - expectedRefreshSeconds) <= 3,
             qPrintable(QString("refresh delay: actual=%1 seconds, expected=%2 seconds").arg(actual).arg(expectedRefreshSeconds)));
         QCOMPARE(login.nextRefreshAt().toLocalTime().toSecsSinceEpoch(), login.nextRefreshAt().toSecsSinceEpoch());
+    }
+
+    void loginWithoutAccountSet_data() {
+        QTest::addColumn<bool>("redirect");
+        QTest::addColumn<QByteArray>("plans");
+        QTest::addColumn<int>("expectedServiceId");
+        QTest::addColumn<QString>("expectedAppAsId");
+        const QByteArray emptyAccount = R"({"productType":"acc","id":45,"administrator":123,"lastAccountSet":{"asId":-1,"asName":"尚未创建账套","appAsid":""}})";
+        const QByteArray existingAccount = R"({"productType":"acc","id":46,"administrator":456,"lastAccountSet":{"appAsid":"678"}})";
+        QTest::newRow("redirect-without-account") << true << QByteArray("[]") << 45 << QString();
+        QTest::newRow("owned-plan-without-account") << false << ("[" + emptyAccount + "]") << 45 << QString();
+        QTest::newRow("prefer-owned-empty-plan") << false << ("[" + existingAccount + "," + emptyAccount + "]") << 45 << QString();
+        QTest::newRow("fallback-without-account") << false << QByteArray(R"([{"productType":"acc","id":47,"administrator":456,"lastAccountSet":{"appAsid":""}}])") << 47 << QString();
+        QTest::newRow("existing-account") << false << ("[" + existingAccount + "]") << 46 << QString("678");
+        QTest::newRow("no-finance-service") << false << QByteArray("[]") << 0 << QString();
+        QTest::newRow("invalid-service") << false << QByteArray(R"([{"productType":"acc","id":0,"lastAccountSet":{"appAsid":"678"}}])") << 0 << QString();
+    }
+
+    void loginWithoutAccountSet() {
+        QFETCH(bool, redirect);
+        QFETCH(QByteArray, plans);
+        QFETCH(int, expectedServiceId);
+        QFETCH(QString, expectedAppAsId);
+        FakeServer server;
+        QTemporaryDir credentials;
+        const QString configPath = QCoreApplication::applicationDirPath() + "/Resource/http/Dev2/Account.json";
+        QVERIFY(!QFileInfo::exists(configPath));
+        struct Cleanup {
+            QString path, environment;
+            ~Cleanup() { QFile::remove(path); lemoncofighelper::SetHttpEnvironment(environment); }
+        } cleanup{configPath, lemoncofighelper::CurrentHttpEnvironment()};
+        QDir().mkpath(QFileInfo(configPath).absolutePath());
+        QFile config(configPath); QVERIFY(config.open(QIODevice::WriteOnly));
+        config.write(QJsonDocument(QJsonObject{{"signInUrl", server.host() + "/token"}, {"authHost", server.host()},
+            {"wbgateMenuUrl", server.host() + "/menu"}, {"wbgatePlanUrl", server.host() + "/plan"}}).toJson());
+        config.close();
+        server.response = [&](const QByteArray &request) {
+            server.httpStatus = 200;
+            server.responseHeaders.clear();
+            if (request.startsWith("POST /token")) return QByteArray(R"({"access_token":"fixture-cookie","expires_in":86400})");
+            if (request.startsWith("POST /v2/api/jwt"))
+                return QByteArray(R"({"success":true,"token":"header.eyJzdWIiOiIxMjMifQ.signature"})");
+            if (request.startsWith("GET /menu") && redirect) {
+                server.httpStatus = 302;
+                server.responseHeaders = "Location: " + server.host().toUtf8() + "/Settings/AccountSets1?serviceID=45\r\nSet-Cookie: service-id=45; Path=/\r\n";
+            }
+            if (request.startsWith("GET /plan")) return QByteArray("{\"statusCode\":true,\"data\":{\"data\":") + plans + "}}";
+            return QByteArray("{}");
+        };
+        lemoncofighelper::SetHttpEnvironment("Dev2");
+        GlobalData global;
+        PwdLoginWidget login(&global, nullptr, credentials.path());
+        login.findChild<QLineEdit*>("editUserName")->setText("13000000001");
+        login.findChild<QLineEdit*>("editPwd")->setText("fixture-password");
+        QSignalSpy success(&login, &PwdLoginWidget::login_success);
+        login.findChild<QPushButton*>("btnPwdLogin")->click();
+        QTRY_VERIFY(!login.isBusy());
+        QCOMPARE(global.m_bLogin, expectedServiceId > 0);
+        QCOMPARE(success.count(), expectedServiceId > 0 ? 1 : 0);
+        QCOMPARE(global.m_nServiceId, expectedServiceId);
+        QCOMPARE(global.m_strAppAsId, expectedAppAsId);
+        if (expectedServiceId > 0) {
+            QCOMPARE(global.m_strNingMengCookie, QString("fixture-cookie"));
+            QCOMPARE(global.m_nUserId, 123);
+            QVERIFY(!global.m_userToken.m_strAccessToken.isEmpty());
+            QSignalSpy status(&login, &PwdLoginWidget::sessionStatusChanged);
+            login.refreshSession();
+            QTRY_VERIFY(!login.isBusy());
+            QVERIFY(global.m_bLogin);
+            QVERIFY(!status.last().at(1).toBool());
+            QCOMPARE(success.count(), 1);
+            QCOMPARE(global.m_nServiceId, expectedServiceId);
+            QCOMPARE(global.m_strAppAsId, expectedAppAsId);
+        } else {
+            QVERIFY(global.m_strNingMengCookie.isEmpty());
+            QVERIFY(global.m_userToken.m_strAccessToken.isEmpty());
+        }
     }
 
     void loginRequestsStayInSelectedEnvironment() {

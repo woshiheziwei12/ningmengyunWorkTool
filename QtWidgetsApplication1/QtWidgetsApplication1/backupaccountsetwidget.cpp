@@ -1,7 +1,9 @@
-﻿#include "backupaccountsetwidget.h"
+﻿#include "WorkspaceArt.h"
+#include "backupaccountsetwidget.h"
 #include "httprequesthelper.h"
 #include "lemoncofighelper.h"
 #include "Common/globaldata.h"
+#include "Common/CloudBackupRestore.h"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -19,6 +21,9 @@
 #include <QVariant>
 #include <QDebug>
 #include <QFileDialog>
+#include <QFileInfo>
+#include <QDragEnterEvent>
+#include <QMimeData>
 #include <QStandardPaths>
 #include <QDir>
 #include <QUrlQuery>
@@ -26,9 +31,16 @@
 #include <QSettings>
 #include <QNetworkCookie>
 
-BackupAccountSetWidget::BackupAccountSetWidget(GlobalData *globalData, QWidget *parent)
+namespace {
+const QString restoreHint = QStringLiteral("选中账套后，拖入一个 ZIP 即可直接恢复。未选中时，可将文件拖到目标账套行。\n保留本地文件和已有账套。无论恢复成功或失败，都会清理本次上传的云端副本。");
+}
+
+BackupAccountSetWidget::BackupAccountSetWidget(GlobalData *globalData, QWidget *parent, bool restore,
+                                               QNetworkAccessManager *network)
     : QWidget(parent),
       m_pGlobalData(globalData),
+      m_restore(restore),
+      m_network(network ? network : CHttpRequestHelper::networkManager()),
       m_nCompletedCount(0),
       m_pPollTimer(nullptr)
 {
@@ -142,6 +154,27 @@ void BackupAccountSetWidget::setupListPage()
     m_pBtnBackup->setMaximumWidth(140);
     m_pBtnBackup->setMinimumHeight(36);
 
+    if (m_restore) {
+        setAcceptDrops(true);
+        m_pAccountTable->setAcceptDrops(false);
+        m_pAccountTable->viewport()->setAcceptDrops(false);
+        m_pEditSavePath->setAcceptDrops(false);
+        titleLabel->setText(QStringLiteral("选择暂存备份包的账套"));
+        m_pBtnSelectAll->hide();
+        m_pAccountTable->hideColumn(0);
+        m_pAccountTable->setSelectionMode(QAbstractItemView::SingleSelection);
+        savePathLabel->setText(QStringLiteral("备份包"));
+        m_pEditSavePath->setPlaceholderText(QStringLiteral("拖入柠檬云 ZIP 备份包直接恢复，或点击右侧选择文件"));
+        m_pBtnBrowse->setText(QStringLiteral("选择…"));
+        m_pBtnBackup->setObjectName("btnRestoreAsNew");
+        m_pBtnBackup->setText(QStringLiteral("恢复为新账套"));
+        m_restoreStatus = new QLabel(restoreHint, page);
+        m_restoreStatus->setTextFormat(Qt::PlainText);
+        m_restoreStatus->setWordWrap(true);
+        m_restoreStatus->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        layout->addWidget(m_restoreStatus);
+    }
+
     btnLayout->addWidget(m_pBtnBack);
     btnLayout->addStretch();
     btnLayout->addWidget(m_pBtnBackup);
@@ -150,7 +183,8 @@ void BackupAccountSetWidget::setupListPage()
     connect(m_pBtnSelectAll, &QPushButton::toggled, this, [this](bool checked) {
         onSelectAllChanged(checked ? Qt::Checked : Qt::Unchecked);
     });
-    connect(m_pBtnBackup, &QPushButton::clicked, this, &BackupAccountSetWidget::onBackupBtnClicked);
+    connect(m_pBtnBackup, &QPushButton::clicked, this,
+            m_restore ? &BackupAccountSetWidget::startCloudRestore : &BackupAccountSetWidget::onBackupBtnClicked);
     connect(m_pBtnBack, &QPushButton::clicked, this, &BackupAccountSetWidget::onBackClicked);
     connect(m_pBtnBrowse, &QPushButton::clicked, this, &BackupAccountSetWidget::onBrowseSavePath);
 
@@ -232,13 +266,20 @@ QString BackupAccountSetWidget::buildCookieString() const
 
 void BackupAccountSetWidget::loadAccountSetList()
 {
+    if (property("sessionBusyCloudTask").toBool()) return;
+    ++m_listGeneration;
+    if (m_restore) {
+        m_restoreStatus->setText(restoreHint);
+        m_pEditSavePath->clear();
+    }
     showLoading();
     m_pLoadingLabel->setText(QStringLiteral("\u6b63\u5728\u5237\u65b0\u8d26\u5957\u4fe1\u606f..."));
     m_accountSetList.clear();
     m_pAccountTable->setRowCount(0);
 
-    // 先刷新 appasid，再加载账套列表
-    refreshAppAsId();
+    // Restore uses the selected service and account without changing the active session.
+    if (m_restore) fetchPlanServiceParams();
+    else refreshAppAsId();
 }
 
 void BackupAccountSetWidget::refreshAppAsId()
@@ -260,9 +301,10 @@ void BackupAccountSetWidget::refreshAppAsId()
     QString cookie = "ningmengcookie=" + m_pGlobalData->m_strNingMengCookie;
     request.setRawHeader("Cookie", cookie.toUtf8());
 
-    QNetworkReply *reply = CHttpRequestHelper::networkManager()->get(request);
+    QNetworkReply *reply = m_network->get(request);
     CHttpRequestHelper::handleSslErrors(reply);
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation = m_listGeneration]() {
+        if (generation != m_listGeneration) return reply->deleteLater();
         onRefreshAppAsIdFinished(reply);
     });
 }
@@ -321,9 +363,10 @@ void BackupAccountSetWidget::fetchPlanServiceParams()
     request.setRawHeader("Authorization", ("Bearer " + m_pGlobalData->m_userToken.m_strAccessToken).toUtf8());
     request.setRawHeader("Cookie", ("ningmengcookie=" + m_pGlobalData->m_strNingMengCookie).toUtf8());
 
-    QNetworkReply *reply = CHttpRequestHelper::networkManager()->get(request);
+    QNetworkReply *reply = m_network->get(request);
     CHttpRequestHelper::handleSslErrors(reply);
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation = m_listGeneration]() {
+        if (generation != m_listGeneration) return reply->deleteLater();
         onFetchPlanFinished(reply);
     });
 }
@@ -385,9 +428,10 @@ void BackupAccountSetWidget::onFetchPlanFinished(QNetworkReply *reply)
         return;
     }
 
-    // 使用第一个匹配plan设置全局参数
-    m_pGlobalData->m_nServiceId = m_matchedPlans[0].serviceId;
-    m_pGlobalData->m_strAppAsId = m_matchedPlans[0].appAsId;
+    if (!m_restore) {
+        m_pGlobalData->m_nServiceId = m_matchedPlans[0].serviceId;
+        m_pGlobalData->m_strAppAsId = m_matchedPlans[0].appAsId;
+    }
 
     doLoadAccountSetList();
 }
@@ -420,9 +464,10 @@ void BackupAccountSetWidget::doLoadAccountSetList()
         request.setRawHeader("appasid", mp.appAsId.toUtf8());
         request.setRawHeader("Cookie", buildCookieStringForPlan(mp.serviceId).toUtf8());
 
-        QNetworkReply *reply = CHttpRequestHelper::networkManager()->get(request);
+        QNetworkReply *reply = m_network->get(request);
         CHttpRequestHelper::handleSslErrors(reply);
-        connect(reply, &QNetworkReply::finished, this, [this, reply, i]() {
+        connect(reply, &QNetworkReply::finished, this, [this, reply, i, generation = m_listGeneration]() {
+            if (generation != m_listGeneration) return reply->deleteLater();
             onFetchListFinished(reply, i);
         });
     }
@@ -449,7 +494,7 @@ void BackupAccountSetWidget::onFetchListFinished(QNetworkReply *reply, int planI
                 {
                     QJsonObject obj = arr[i].toObject();
                     BackupAccountSetInfo info;
-                    info.asId = obj["asid"].toInt();
+                    info.asId = obj["asid"].toVariant().toInt();
                     info.asName = obj["asname"].toString();
                     info.appAsId = obj["appAsId"].toString();
                     info.asStartDate = QString::number(obj["asStartYear"].toInt()) + "-"
@@ -488,14 +533,16 @@ void BackupAccountSetWidget::populateTable()
     {
         const BackupAccountSetInfo &info = m_accountSetList[i];
 
-        QWidget *checkWidget = new QWidget(m_pAccountTable);
-        QHBoxLayout *checkLayout = new QHBoxLayout(checkWidget);
-        checkLayout->setContentsMargins(0, 0, 0, 0);
-        checkLayout->setAlignment(Qt::AlignCenter);
-        QCheckBox *checkBox = new QCheckBox(checkWidget);
-        checkBox->setObjectName(QString("check_%1").arg(i));
-        checkLayout->addWidget(checkBox);
-        m_pAccountTable->setCellWidget(i, 0, checkWidget);
+        if (!m_restore) {
+            QWidget *checkWidget = new QWidget(m_pAccountTable);
+            QHBoxLayout *checkLayout = new QHBoxLayout(checkWidget);
+            checkLayout->setContentsMargins(0, 0, 0, 0);
+            checkLayout->setAlignment(Qt::AlignCenter);
+            QCheckBox *checkBox = new QCheckBox(checkWidget);
+            checkBox->setObjectName(QString("check_%1").arg(i));
+            checkLayout->addWidget(checkBox);
+            m_pAccountTable->setCellWidget(i, 0, checkWidget);
+        }
 
         m_pAccountTable->setItem(i, 1, new QTableWidgetItem(info.asName));
         m_pAccountTable->setItem(i, 2, new QTableWidgetItem(info.asStartDate));
@@ -503,7 +550,102 @@ void BackupAccountSetWidget::populateTable()
         m_pAccountTable->setItem(i, 4, new QTableWidgetItem(QString::number(info.serviceId)));
     }
 
+    if (m_restore && m_accountSetList.size() == 1) m_pAccountTable->selectRow(0);
     showList();
+}
+
+QString BackupAccountSetWidget::droppedBackup(const QDropEvent *event) const
+{
+    if (!m_restore || m_pStackedWidget->currentIndex() != 1 || property("sessionBusyCloudTask").toBool()
+        || !event->possibleActions().testFlag(Qt::CopyAction))
+        return {};
+    const auto urls = event->mimeData()->urls();
+    if (urls.size() != 1 || !urls.first().isLocalFile()) return {};
+    const QFileInfo file(urls.first().toLocalFile());
+    if (file.suffix().compare("zip", Qt::CaseInsensitive) != 0 || !file.isFile()
+        || !file.isReadable() || file.size() == 0)
+        return {};
+    return file.absoluteFilePath();
+}
+
+void BackupAccountSetWidget::dragEnterEvent(QDragEnterEvent *event)
+{
+    if (droppedBackup(event).isEmpty()) return event->ignore();
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+}
+
+void BackupAccountSetWidget::dropEvent(QDropEvent *event)
+{
+    const auto path = droppedBackup(event);
+    if (path.isEmpty()) return event->ignore();
+
+    const auto selected = m_pAccountTable->selectionModel()->selectedRows(1);
+    auto *viewport = m_pAccountTable->viewport();
+    const auto point = viewport->mapFrom(this, event->pos());
+    int row = selected.isEmpty() ? -1 : selected.first().row();
+    if (row < 0 && viewport->rect().contains(point)) row = m_pAccountTable->indexAt(point).row();
+    if (row < 0 || row >= m_accountSetList.size()) {
+        m_restoreStatus->setText(QStringLiteral("请将 ZIP 拖到目标账套行，或先选中一个账套再拖入。"));
+        return event->ignore();
+    }
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+    m_pAccountTable->selectRow(row);
+    setBackupFile(path);
+    runCloudRestore(m_accountSetList.at(row));
+}
+
+void BackupAccountSetWidget::setBackupFile(const QString &path)
+{
+    m_backupDirectory = QFileInfo(path).absolutePath();
+    m_pEditSavePath->setText(QDir::toNativeSeparators(path));
+}
+
+void BackupAccountSetWidget::startCloudRestore()
+{
+    const auto rows = m_pAccountTable->selectionModel()->selectedRows(1);
+    if (rows.size() != 1 || rows.first().row() >= m_accountSetList.size()) {
+        m_restoreStatus->setText(QStringLiteral("请在上方选择一个账套，用于暂存本次上传的备份包。"));
+        return;
+    }
+    const auto account = m_accountSetList.at(rows.first().row());
+    if (savePath().isEmpty()) onBrowseSavePath();
+    if (savePath().isEmpty()) return;
+
+    QMessageBox confirm(QMessageBox::Question, QStringLiteral("恢复为新账套"),
+        QStringLiteral("将 %1 上传到「%2」，在服务 %3 下恢复为新账套。\n已有账套不会被覆盖。无论恢复成功或失败，都会清理本次上传的云端副本，保留本地文件。")
+            .arg(QFileInfo(savePath()).fileName(), account.asName, QString::number(account.serviceId)),
+        QMessageBox::Ok | QMessageBox::Cancel, this);
+    confirm.setTextFormat(Qt::PlainText);
+    confirm.setDefaultButton(QMessageBox::Cancel);
+    if (confirm.exec() != QMessageBox::Ok) return;
+    runCloudRestore(account);
+}
+
+void BackupAccountSetWidget::runCloudRestore(const BackupAccountSetInfo &account)
+{
+    setProperty("sessionBusyCloudTask", true);
+    m_pAccountTable->setEnabled(false);
+    m_pBtnBrowse->setEnabled(false);
+    m_pBtnBackup->setEnabled(false);
+    auto *job = new CloudBackupRestore(m_network,
+        {account.asId, account.serviceId, account.appAsId, buildCookieStringForPlan(account.serviceId).toUtf8()}, this);
+    connect(job, &CloudBackupRestore::progress, m_restoreStatus, &QLabel::setText);
+    connect(job, &CloudBackupRestore::finished, this, [this](bool success, const QString &message) {
+        setProperty("sessionBusyCloudTask", false);
+        m_pAccountTable->setEnabled(true);
+        m_pBtnBrowse->setEnabled(true);
+        m_pBtnBackup->setEnabled(true);
+        m_pEditSavePath->clear();
+        m_restoreStatus->setText(message);
+        QMessageBox result(success ? QMessageBox::Information : QMessageBox::Warning,
+                           QStringLiteral("恢复为新账套"), message, QMessageBox::Ok, window());
+        result.setTextFormat(Qt::PlainText);
+        result.setTextInteractionFlags(Qt::TextSelectableByMouse);
+        result.exec();
+    });
+    job->start(savePath());
 }
 
 QString BackupAccountSetWidget::buildCookieStringForPlan(int serviceId) const
@@ -602,7 +744,7 @@ void BackupAccountSetWidget::startBackupTask(int taskIndex)
     request.setRawHeader("appasid", task.appAsId.toUtf8());
     request.setRawHeader("Cookie", buildCookieStringForPlan(task.serviceId).toUtf8());
 
-    QNetworkReply *reply = CHttpRequestHelper::networkManager()->post(request, QByteArray("{}"));
+    QNetworkReply *reply = m_network->post(request, QByteArray("{}"));
     CHttpRequestHelper::handleSslErrors(reply);
     connect(reply, &QNetworkReply::finished, this, [this, reply, taskIndex]() {
         onBackupStartFinished(reply, taskIndex);
@@ -629,9 +771,9 @@ void BackupAccountSetWidget::onTaskFinished(int taskIndex)
             const BackupResult &res = m_backupResults[i];
             m_pResultTable->setItem(i, 0, new QTableWidgetItem(res.asName));
 
-            QTableWidgetItem *statusItem = new QTableWidgetItem(
+            QTableWidgetItem *statusItem = new WorkspaceArt::StatusItem(
                 res.success ? QStringLiteral("\u6210\u529f") : QStringLiteral("\u5931\u8d25"));
-            statusItem->setForeground(res.success ? QColor(110, 224, 177) : QColor(255, 139, 162));
+            statusItem->setData(WorkspaceArt::StatusItem::ToneRole, res.success ? WorkspaceArt::StatusItem::Success : WorkspaceArt::StatusItem::Error);
             m_pResultTable->setItem(i, 1, statusItem);
 
             m_pResultTable->setItem(i, 2, new QTableWidgetItem(res.message));
@@ -699,7 +841,7 @@ void BackupAccountSetWidget::pollProgress(int taskIndex)
     request.setRawHeader("appasid", task.appAsId.toUtf8());
     request.setRawHeader("Cookie", buildCookieStringForPlan(task.serviceId).toUtf8());
 
-    QNetworkReply *reply = CHttpRequestHelper::networkManager()->post(request, QByteArray("{}"));
+    QNetworkReply *reply = m_network->post(request, QByteArray("{}"));
     CHttpRequestHelper::handleSslErrors(reply);
     connect(reply, &QNetworkReply::finished, this, [this, reply, taskIndex]() {
         onPollProgressFinished(reply, taskIndex);
@@ -767,7 +909,7 @@ void BackupAccountSetWidget::downloadFile(int taskIndex)
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          QNetworkRequest::ManualRedirectPolicy);
 
-    QNetworkReply *reply = CHttpRequestHelper::networkManager()->get(request);
+    QNetworkReply *reply = m_network->get(request);
     CHttpRequestHelper::handleSslErrors(reply);
     connect(reply, &QNetworkReply::finished, this, [this, reply, taskIndex]() {
         onDownloadRedirectFinished(reply, taskIndex);
@@ -800,7 +942,7 @@ void BackupAccountSetWidget::onDownloadRedirectFinished(QNetworkReply *reply, in
         CHttpRequestHelper::setJproApiHeaders(dlRequest);
         dlRequest.setRawHeader("Cookie", buildCookieStringForPlan(m_backupTasks[taskIndex].serviceId).toUtf8());
 
-        QNetworkReply *dlReply = CHttpRequestHelper::networkManager()->get(dlRequest);
+        QNetworkReply *dlReply = m_network->get(dlRequest);
         CHttpRequestHelper::handleSslErrors(dlReply);
         connect(dlReply, &QNetworkReply::finished, this, [this, dlReply, taskIndex]() {
             onDownloadFileFinished(dlReply, taskIndex);
@@ -884,7 +1026,8 @@ void BackupAccountSetWidget::loadSavePath()
             saved = QDir::homePath() + "/Downloads";
     }
 
-    m_pEditSavePath->setText(QDir::toNativeSeparators(saved));
+    if (m_restore) m_backupDirectory = saved;
+    else m_pEditSavePath->setText(QDir::toNativeSeparators(saved));
 }
 
 void BackupAccountSetWidget::persistSavePath()
@@ -895,6 +1038,12 @@ void BackupAccountSetWidget::persistSavePath()
 
 void BackupAccountSetWidget::onBrowseSavePath()
 {
+    if (m_restore) {
+        const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("选择柠檬云备份包"),
+            m_backupDirectory, QStringLiteral("柠檬云备份包 (*.zip)"));
+        if (!path.isEmpty()) setBackupFile(path);
+        return;
+    }
     QString current = m_pEditSavePath->text();
     QString dir = QFileDialog::getExistingDirectory(this,
         QStringLiteral("\u9009\u62e9\u5907\u4efd\u4e0b\u8f7d\u4fdd\u5b58\u76ee\u5f55"), current);

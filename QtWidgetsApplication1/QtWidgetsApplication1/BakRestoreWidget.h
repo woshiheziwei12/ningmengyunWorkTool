@@ -19,19 +19,26 @@ class BakRestoreWidget : public QWidget
 {
     Q_OBJECT
 public:
-    explicit BakRestoreWidget(QWidget* parent = nullptr);
+    enum class Mode { Bak, Suda3000, Suda5000, Qiyou3E };
+    explicit BakRestoreWidget(QWidget* parent = nullptr, Mode mode = Mode::Bak);
     ~BakRestoreWidget() override;
 signals:
     void backToMain();
     void operationLog(const QString& message);
     void operationFinished(bool success);
+protected:
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
 private:
+    const Mode m_mode;
+    bool isSuda() const { return m_mode == Mode::Suda3000 || m_mode == Mode::Suda5000; }
     friend void runBakRestoreTests();
     enum Column { Selected, File, Database, SourceVersion, InternalVersion,
         CompatibilityLevel, BackupType, BackupDate, TargetDatabase, Status, ColumnCount };
     T3SqlConnection connectionOptions() const;
     QVector<BakRestoreSelection> selections() const;
     bool eligible(int row) const;
+    QVector<Qt::CheckState> defaultChecks(bool singleFile) const;
     void invalidateAnalysis();
     void setBusy(bool busy, bool restoring = false);
     void updateSelectionState();

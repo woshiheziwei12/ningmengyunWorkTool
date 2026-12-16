@@ -1,12 +1,15 @@
 #include "BackupRestoreWidget.h"
 #include "vouchergroupnumwidget.h"
 #include "QtWidgetsApplication1.h"
+#include "counterpartyconversionwidget.h"
 #include "functionselectwidget.h"
+#include "WorkspaceArt.h"
 #include "deleteaccountsetwidget.h"
 #include "backupaccountsetwidget.h"
 #include "repairaccountsetwidget.h"
 #include "jsonquerywidget.h"
 #include "wecomdocumentwidget.h"
+#include "DiagnosticDownloadWidget.h"
 #include "subjectcodeconflictwidget.h"
 #include "subjectcodeseparatorwidget.h"
 #include "importpackageuploadwidget.h"
@@ -25,6 +28,7 @@
 #include "Common/LemonWorkToolPaths.h"
 #include "Common/LocalToolEndpoint.h"
 #include "Common/LocalToolServer.h"
+#include "Common/CaptureBridge.h"
 #include "Common/BakLocalCommands.h"
 #include <QFile>
 #include <QStackedWidget>
@@ -99,10 +103,10 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     ui.mainToolBar->hide();
     ui.statusBar->hide();
 
-    setWindowTitle(QStringLiteral("\u67e0\u6aac\u4e91\u5de5\u4f5c\u52a9\u624b"));
     const bool production = lemoncofighelper::CurrentHttpEnvironment() == "Pro";
     m_environmentName = production ? QStringLiteral("正式环境") : QStringLiteral("测试环境");
-    setWindowTitle(windowTitle() + " · " + m_environmentName);
+    const QString versionText = QStringLiteral("v%1").arg(QCoreApplication::applicationVersion());
+    setWindowTitle(QStringLiteral("柠檬云工作助手 %1 · %2").arg(versionText, m_environmentName));
     setProperty("environment", production ? "pro" : "test");
     setupTray();
 
@@ -123,23 +127,6 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     setMinimumSize(minimumWindowSize);
     resize(preferredWindowSize);
 
-    // The workspace theme is local to this window; login keeps its own stylesheet.
-    QFile file(":/Resource/qss/workspace.css");
-    if (file.open(QFile::ReadOnly))
-    {
-        QString theme = QString::fromUtf8(file.readAll());
-        if (!production) {
-            // Replace the shared surface palette so every lazily-created tool inherits its environment.
-            theme.replace("#0d1424", "#201810").replace("#131c33", "#382417")
-                .replace("#0b1120", "#21160f").replace("#10192b", "#352419")
-                .replace("#172238", "#3b2b1e").replace("#1b2940", "#392b21")
-                .replace("#151f33", "#2b211a").replace("#1e3554", "#563c25")
-                .replace("#222b50", "#423022").replace("#342852", "#493125")
-                .replace("#1e293b", "#3b2b20");
-        }
-        setStyleSheet(theme);
-    }
-
     // 主框架：固定导航侧栏 + 页面内容区。
     QWidget *centralWidget = new QWidget(this);
     centralWidget->setObjectName("mainShell");
@@ -150,11 +137,11 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     m_pSideBarWidget = new QWidget(centralWidget);
     QWidget *sideBarWidget = m_pSideBarWidget;
     sideBarWidget->setObjectName("sideBar");
-    sideBarWidget->setFixedWidth(226);
+    sideBarWidget->setFixedWidth(212);
     m_pSideBarLayout = new QVBoxLayout(sideBarWidget);
     QVBoxLayout *sideBarLayout = m_pSideBarLayout;
     sideBarLayout->setContentsMargins(20, 24, 20, 20);
-    sideBarLayout->setSpacing(10);
+    sideBarLayout->setSpacing(6);
 
     m_pBrandWidget = new QWidget(sideBarWidget);
     QWidget *brandWidget = m_pBrandWidget;
@@ -185,7 +172,7 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     brandTextLayout->addWidget(brandSubtitle);
     brandLayout->addLayout(brandTextLayout, 1);
     sideBarLayout->addWidget(brandWidget);
-    sideBarLayout->addSpacing(28);
+    sideBarLayout->addSpacing(22);
 
     m_pNavCaption = new QLabel(QStringLiteral("\u5bfc\u822a"), sideBarWidget);
     QLabel *navCaption = m_pNavCaption;
@@ -198,13 +185,12 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     m_pBtnHome->setChecked(true);
     m_pBtnHome->setCursor(Qt::PointingHandCursor);
     sideBarLayout->addWidget(m_pBtnHome);
-    const QStringList symbols = {QStringLiteral("云"), QStringLiteral("科"), QStringLiteral("凭"),
-        QStringLiteral("包"), QStringLiteral("查")};
+    m_pBtnHome->setIconSize(QSize(20, 20));
     for (int category = 1; category <= 5; ++category) {
         auto *button = new QPushButton(sideBarWidget);
         button->setObjectName(QString("navCategory%1").arg(category));
         button->setProperty("sideNav", true);
-        button->setProperty("navSymbol", symbols.at(category - 1));
+        button->setIconSize(QSize(20, 20));
         button->setCheckable(true);
         button->setCursor(Qt::PointingHandCursor);
         button->setToolTip(FunctionSelectWidget::categoryTitle(category));
@@ -247,14 +233,17 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     QLabel *accountLabel = new QLabel(displayName, sessionCard);
     accountLabel->setObjectName("sessionAccount");
     accountLabel->setToolTip(displayName);
+    accountLabel->setTextFormat(Qt::PlainText);
+    accountLabel->setText(accountLabel->fontMetrics().elidedText(displayName, Qt::ElideMiddle, 132));
     sessionLayout->addWidget(accountLabel);
     auto *refreshButton = new QPushButton(QStringLiteral("立即刷新授权"), sessionCard);
+    refreshButton->setCursor(Qt::PointingHandCursor);
     refreshButton->setObjectName("btnRefreshSession");
     connect(refreshButton, &QPushButton::clicked, this, &QtWidgetsApplication1::refreshSessionRequested);
     sessionLayout->addWidget(refreshButton);
     sideBarLayout->addWidget(sessionCard);
 
-    m_pSideVersion = new QLabel(QStringLiteral("DESKTOP TOOL  ·  2026"), sideBarWidget);
+    m_pSideVersion = new QLabel(QStringLiteral("桌面工具  ·  %1").arg(versionText), sideBarWidget);
     QLabel *versionLabel = m_pSideVersion;
     versionLabel->setObjectName("sideVersion");
     sideBarLayout->addWidget(versionLabel);
@@ -270,9 +259,21 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     QWidget *topBarWidget = new QWidget(contentWidget);
     topBarWidget->setObjectName("topBar");
     QHBoxLayout *topBar = new QHBoxLayout(topBarWidget);
-    topBar->setContentsMargins(30, 12, 28, 12);
-    topBar->setSpacing(16);
+    topBar->setContentsMargins(26, 12, 26, 12);
+    topBarWidget->setMinimumHeight(66);
+    topBar->setSpacing(10);
 
+    m_headerBack = new QPushButton(topBarWidget);
+    m_headerBack->setObjectName("btnHeaderBack");
+    m_headerBack->setIconSize(QSize(18, 18));
+    m_headerBack->setCursor(Qt::PointingHandCursor);
+    topBar->addWidget(m_headerBack);
+    connect(m_headerBack, &QPushButton::clicked, this, [this]() {
+        if (m_pStackedWidget->currentWidget() == m_pFunctionSelectWidget)
+            showFunctionSelect();
+        else
+            onBackToMain();
+    });
     QVBoxLayout *pageHeaderLayout = new QVBoxLayout();
     pageHeaderLayout->setContentsMargins(0, 0, 0, 0);
     pageHeaderLayout->setSpacing(2);
@@ -286,10 +287,18 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     pageHeaderLayout->addWidget(m_pHeaderSubtitle);
     topBar->addLayout(pageHeaderLayout, 1);
 
-    m_pBtnOpenWebsite = new QPushButton(QStringLiteral("\u6253\u5f00\u67e0\u6aac\u4e91\u5b98\u7f51  \u2197"), topBarWidget);
+    m_pBtnOpenWebsite = new QPushButton(topBarWidget);
     m_pBtnOpenWebsite->setObjectName("btnOpenWebsite");
     m_pBtnOpenWebsite->setCursor(Qt::PointingHandCursor);
+    m_pBtnOpenWebsite->setToolTip(QStringLiteral("打开柠檬云官网"));
+    auto *themeButton = new QPushButton(topBarWidget);
+    themeButton->setObjectName("btnTheme");
+    themeButton->setCursor(Qt::PointingHandCursor);
+    themeButton->setIconSize(QSize(18, 18));
     auto *environmentButton = new QPushButton(m_environmentName, topBarWidget);
+    environmentButton->setIcon(windowIcon());
+    environmentButton->setIconSize(QSize(19, 19));
+    environmentButton->setCursor(Qt::PointingHandCursor);
     environmentButton->setObjectName("btnSwitchEnvironment");
     environmentButton->setProperty("environment", production ? "pro" : "test");
     environmentButton->setToolTip(QStringLiteral("使用已保存的账号密码切换环境"));
@@ -299,6 +308,7 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     switchAction->setObjectName("actionSwitchEnvironment");
     environmentMenu->addAction(QStringLiteral("退出工具"), this, &QtWidgetsApplication1::requestExit);
     environmentButton->setMenu(environmentMenu);
+    topBar->addWidget(themeButton);
     topBar->addWidget(environmentButton);
     topBar->addWidget(m_pBtnOpenWebsite);
 
@@ -315,6 +325,7 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     mainLayout->addWidget(contentWidget, 1);
 
     setCentralWidget(centralWidget);
+    WorkspaceArt::installThemeMenu(this, themeButton, production);
 
     // 功能选择页 (index 0)
     m_pFunctionSelectWidget = new FunctionSelectWidget(m_pGlobalData, this);
@@ -325,7 +336,7 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     connect(m_pFunctionSelectWidget, &FunctionSelectWidget::categoryChanged, this, [this](int category) {
         m_returnCategory = category;
         updatePageHeader(FunctionSelectWidget::categoryTitle(category),
-            FunctionSelectWidget::categoryDescription(category), category == 0);
+            QString(), category == 0);
         updateNavigation(category);
     });
     connect(m_pStackedWidget, &QStackedWidget::currentChanged, this, [this](int) {
@@ -360,6 +371,29 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     if (!packageEndpoint.isEmpty() && QStandardPaths::isTestModeEnabled())
         packageEndpoint += ".test." + QString::number(QCoreApplication::applicationPid());
     const QString dataDirectory = LemonWorkToolPaths::userDataDirectory();
+    m_captureBridge = new CaptureBridge(this);
+    auto *captureServer = new LocalToolServer([this](const QJsonObject &req, LocalToolServer::Reply reply, quint32 peerPid) {
+        reply(m_captureBridge->dispatch(req, peerPid));
+    }, 5000, LocalToolServer::error("timeout", QStringLiteral("抓包工作台响应超时。")), this);
+    QString captureEndpoint = LocalToolEndpoint::name("Capture");
+    if (!captureEndpoint.isEmpty() && QStandardPaths::isTestModeEnabled())
+        captureEndpoint += ".test." + QString::number(QCoreApplication::applicationPid());
+    if (!dataDirectory.isEmpty() && !captureServer->start(captureEndpoint, QDir(dataDirectory).filePath("DesktopBridge")))
+        AppLogger::warning(captureServer->errorText());
+    m_diagnostics = new DiagnosticDownloadWidget(this);
+    addToolPage(m_diagnostics);
+    auto *diagnosticServer = new LocalToolServer([this](const QJsonObject &request, LocalToolServer::Reply reply) {
+        if (!isEnabled() || QApplication::activeModalWidget()) {
+            reply(LocalToolServer::error("busy", QStringLiteral("工作台暂时不可用。")));
+            return;
+        }
+        m_diagnostics->dispatch(request, std::move(reply));
+    }, 1800000, LocalToolServer::error("read_timeout", QStringLiteral("下载超时，请在工作台核对进度。")), this);
+    QString diagnosticEndpoint = LocalToolEndpoint::name("Diagnostics");
+    if (!diagnosticEndpoint.isEmpty() && QStandardPaths::isTestModeEnabled())
+        diagnosticEndpoint += ".test." + QString::number(QCoreApplication::applicationPid());
+    if (!dataDirectory.isEmpty() && !diagnosticServer->start(diagnosticEndpoint, QDir(dataDirectory).filePath("DesktopBridge")))
+        AppLogger::warning(diagnosticServer->errorText());
     auto *editorServer = new LocalToolServer([this](const QJsonObject &request, LocalToolServer::Reply reply) {
         if (!isEnabled() || QApplication::activeModalWidget()) {
             reply(LocalToolServer::error("busy", QStringLiteral("工作台暂时不可用。"))); return;
@@ -488,13 +522,11 @@ void QtWidgetsApplication1::updateResponsiveChrome()
 
     const bool compactSidebar = width() < 1040;
     const bool shortWindow = height() < 680;
-    const int sideBarWidth = compactSidebar ? 74 : 226;
+    const int sideBarWidth = compactSidebar ? 74 : 212;
     const int contentWidth = qMax(0, width() - sideBarWidth);
     for (int index = 0; index < m_categoryButtons.size(); ++index) {
         auto *button = m_categoryButtons.at(index);
-        button->setText(compactSidebar ? button->property("navSymbol").toString()
-            : QStringLiteral("%1   %2").arg(button->property("navSymbol").toString(),
-                FunctionSelectWidget::categoryTitle(index + 1)));
+        button->setText(compactSidebar ? QString() : "  " + FunctionSelectWidget::categoryTitle(index + 1));
         if (!button->property("compact").isValid() || button->property("compact").toBool() != compactSidebar) {
             button->setProperty("compact", compactSidebar);
             button->style()->unpolish(button);
@@ -505,12 +537,8 @@ void QtWidgetsApplication1::updateResponsiveChrome()
 
     if (m_pSideBarWidget->width() != sideBarWidth)
         m_pSideBarWidget->setFixedWidth(sideBarWidth);
-    m_pSideBarLayout->setContentsMargins(compactSidebar ? 10 : 20,
-                                         compactSidebar ? 18 : 24,
-                                         compactSidebar ? 10 : 20,
-                                         compactSidebar ? 14 : 20);
-    m_pBrandLayout->setContentsMargins(compactSidebar ? 6 : 0, 0,
-                                       compactSidebar ? 6 : 0, 0);
+    m_pSideBarLayout->setContentsMargins(compactSidebar ? 10 : 16, 18, compactSidebar ? 10 : 16, 16);
+    m_pBrandLayout->setContentsMargins(compactSidebar ? 6 : 4, 0, compactSidebar ? 6 : 0, 0);
     m_pBrandLayout->setSpacing(compactSidebar ? 0 : 11);
 
     if (m_pBrandTitle)
@@ -524,19 +552,16 @@ void QtWidgetsApplication1::updateResponsiveChrome()
     if (m_pSideVersion)
         m_pSideVersion->setVisible(!compactSidebar && !shortWindow);
 
-    m_pBtnHome->setText(compactSidebar ? QStringLiteral("\u9996\u9875")
-                                       : QStringLiteral("\u5de5\u4f5c\u53f0"));
+    m_pBtnHome->setText(compactSidebar ? QString() : QStringLiteral("  工作台"));
     m_pBtnHome->setToolTip(QStringLiteral("\u8fd4\u56de\u5de5\u4f5c\u53f0"));
     m_pBtnHome->setAccessibleName(QStringLiteral("\u5de5\u4f5c\u53f0"));
     m_pBtnHome->setProperty("compact", compactSidebar);
     m_pSideBarWidget->setProperty("compact", compactSidebar);
 
     if (m_pHeaderSubtitle)
-        m_pHeaderSubtitle->setVisible(contentWidth >= 520 && !shortWindow);
+        m_pHeaderSubtitle->setVisible(!m_pHeaderSubtitle->text().isEmpty() && contentWidth >= 640 && !shortWindow);
     if (m_pBtnOpenWebsite)
-        m_pBtnOpenWebsite->setText(contentWidth < 560
-            ? QStringLiteral("\u5b98\u7f51  \u2197")
-            : QStringLiteral("\u6253\u5f00\u67e0\u6aac\u4e91\u5b98\u7f51  \u2197"));
+        m_pBtnOpenWebsite->setText(contentWidth < 860 ? QStringLiteral("官网") : QStringLiteral("柠檬云官网"));
 
     if (styleChanged)
     {
@@ -603,15 +628,25 @@ void QtWidgetsApplication1::addToolPage(QWidget *page)
 
 void QtWidgetsApplication1::showToolPage(QWidget *page)
 {
+    // Keep result headings and instructions, suppress only a redundant page title.
+    for (auto *label : page->findChildren<QLabel*>("labelPageTitle", Qt::FindDirectChildrenOnly)) {
+        if (label->text() == m_pHeaderTitle->text()) label->hide();
+    }
     m_pStackedWidget->setCurrentWidget(m_toolContainers.value(page));
 }
 
 void QtWidgetsApplication1::updatePageHeader(const QString &title, const QString &subtitle, bool isHome)
 {
+    m_headerBack->setVisible(!isHome);
+    m_headerBack->setToolTip(subtitle.isEmpty() ? QStringLiteral("返回工作台") :
+        QStringLiteral("返回") + FunctionSelectWidget::categoryTitle(m_returnCategory));
+    m_headerBack->setAccessibleName(m_headerBack->toolTip());
     if (m_pHeaderTitle)
         m_pHeaderTitle->setText(title);
-    if (m_pHeaderSubtitle)
+    if (m_pHeaderSubtitle) {
         m_pHeaderSubtitle->setText(subtitle);
+        m_pHeaderSubtitle->setVisible(!subtitle.isEmpty() && height() >= 680 && width() - m_pSideBarWidget->width() >= 640);
+    }
     if (m_pBtnHome)
         m_pBtnHome->setChecked(isHome);
 }
@@ -632,20 +667,21 @@ void QtWidgetsApplication1::showDeleteAccountSet()
     m_pDeleteAccountSetWidget->loadAccountSetList();
 }
 
-void QtWidgetsApplication1::showBackupAccountSet()
+void QtWidgetsApplication1::showBackupAccountSet(bool restore)
 {
-    AppLogger::operation(QStringLiteral("显示备份下载账套页"));
-    updatePageHeader(QStringLiteral("\u5907\u4efd\u4e0b\u8f7d"),
-                     QStringLiteral("\u5c06\u4e91\u7aef\u8d26\u5957\u5b89\u5168\u5f52\u6863\u5230\u672c\u5730"));
-    if (!m_pBackupAccountSetWidget)
+    if (restore)
+        updatePageHeader(QStringLiteral("恢复为新账套"), QStringLiteral("选择一个已有账套暂存备份包，在同一服务下创建新账套"));
+    else
+        updatePageHeader(QStringLiteral("备份下载"), QStringLiteral("将云端账套安全归档到本地"));
+    auto *&page = restore ? m_cloudRestoreWidget : m_pBackupAccountSetWidget;
+    if (!page)
     {
-        m_pBackupAccountSetWidget = new BackupAccountSetWidget(m_pGlobalData, this);
-        addToolPage(m_pBackupAccountSetWidget);
-        connect(m_pBackupAccountSetWidget, &BackupAccountSetWidget::backToMain,
-                this, &QtWidgetsApplication1::onBackToMain);
+        page = new BackupAccountSetWidget(m_pGlobalData, this, restore);
+        addToolPage(page);
+        connect(page, &BackupAccountSetWidget::backToMain, this, &QtWidgetsApplication1::onBackToMain);
     }
-    showToolPage(m_pBackupAccountSetWidget);
-    m_pBackupAccountSetWidget->loadAccountSetList();
+    showToolPage(page);
+    page->loadAccountSetList();
 }
 
 void QtWidgetsApplication1::showRepairAccountSet()
@@ -813,6 +849,18 @@ void QtWidgetsApplication1::ensureImportPackageUpload()
     }
 }
 
+void QtWidgetsApplication1::showCounterpartyConversion()
+{
+    updatePageHeader(QStringLiteral("往来单位转客户/供应商"), QStringLiteral("按科目名称转换辅助核算类别并合并同名单位"));
+    if (!m_counterpartyConversion) {
+        m_counterpartyConversion = new CounterpartyConversionWidget(this);
+        addToolPage(m_counterpartyConversion);
+        connect(m_counterpartyConversion, &CounterpartyConversionWidget::backToMain, this, &QtWidgetsApplication1::onBackToMain);
+    }
+    showToolPage(m_counterpartyConversion);
+    m_counterpartyConversion->refreshInputFiles();
+}
+
 void QtWidgetsApplication1::showAllowNullAaType()
 {
     AppLogger::operation(QStringLiteral("\u663e\u793a\u51ed\u8bc1\u8f85\u52a9\u6838\u7b97\u8865\u975e\u5fc5\u5f55\u9875\u9762"));
@@ -925,7 +973,7 @@ void QtWidgetsApplication1::showDatabaseCleanup()
 void QtWidgetsApplication1::showBackupRestore(int softwareId)
 {
     updatePageHeader(QStringLiteral("恢复备份包"),
-        QStringLiteral("选择备份类型，检查数据库版本后恢复到本地实例或 211"));
+        QStringLiteral("选择备份类型，恢复到数据库或将利信 LBK 转为 MDB 文件"));
     if (!m_pBackupRestoreWidget) {
         m_pBackupRestoreWidget = new BackupRestoreWidget(this);
         addToolPage(m_pBackupRestoreWidget);
@@ -957,7 +1005,13 @@ void QtWidgetsApplication1::showVoucherGroupNumRepair()
 void QtWidgetsApplication1::onFunctionSelected(int functionId)
 {
     AppLogger::operation(QStringLiteral("选择功能 functionId=%1").arg(functionId));
-    if (functionId != 4 && functionId != 7) {
+    if (functionId == 31) {
+        const QString error = m_captureBridge->open();
+        if (!error.isEmpty() && !error.contains(QStringLiteral("已取消")))
+            QMessageBox::warning(this, QStringLiteral("网络抓包"), error);
+        return;
+    }
+    if (functionId != 7) {
         m_returnCategory = FunctionSelectWidget::categoryForFunction(functionId);
         updateNavigation(m_returnCategory);
     }
@@ -969,12 +1023,11 @@ void QtWidgetsApplication1::onFunctionSelected(int functionId)
     case 2:
         showBackupAccountSet();
         break;
+    case 32:
+        showBackupAccountSet(true);
+        break;
     case 3:
         showRepairAccountSet();
-        break;
-    case 4:
-        QMessageBox::information(this, QStringLiteral("\u622a\u53d6\u8d26\u5957\u7279\u5b9a\u5e74\u4efd\u7684\u6570\u636e"),
-                                 QStringLiteral("\u622a\u53d6\u8d26\u5957\u7279\u5b9a\u5e74\u4efd\u7684\u6570\u636e\u529f\u80fd\u5f85\u5b9e\u73b0"));
         break;
     case 5:
         showSubjectCodeConflict();
@@ -988,8 +1041,15 @@ void QtWidgetsApplication1::onFunctionSelected(int functionId)
     case 8:
         showJsonQuery();
         break;
+    case 29:
+        showCounterpartyConversion();
+        break;
     case 28:
         showWecomDocument();
+        break;
+    case 30:
+        updatePageHeader(QStringLiteral("问题资料下载"), QStringLiteral("按日期和手机号筛选排查包，或按问题编号收集企微资料"));
+        showToolPage(m_diagnostics);
         break;
     case 9:
         showSubjectCodeSeparator();
@@ -1239,6 +1299,15 @@ void QtWidgetsApplication1::requestExit()
 
 void QtWidgetsApplication1::updateSessionStatus(const QString &message, bool warning)
 {
+    for (const char *name : {"sessionStatusDot", "sessionStatusText"}) {
+        auto *item = findChild<QLabel*>(name);
+        if (item && warning != m_sessionWarning) {
+            item->setProperty("warning", warning);
+            item->style()->unpolish(item);
+            item->style()->polish(item);
+            item->update();
+        }
+    }
     if (auto *label = findChild<QLabel*>("sessionStatusText")) {
         label->setText(warning ? QStringLiteral("授权需要关注") : QStringLiteral("授权自动续期"));
         label->setToolTip(message);

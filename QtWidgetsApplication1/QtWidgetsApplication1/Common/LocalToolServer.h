@@ -15,6 +15,9 @@ class LocalToolServer final : public QObject
 public:
     using Reply = std::function<void(const QJsonObject &)>;
     using Handler = std::function<void(const QJsonObject &, Reply)>;
+    using PeerHandler = std::function<void(const QJsonObject &, Reply, quint32)>;
+    LocalToolServer(PeerHandler handler, int timeoutMs, QJsonObject timeoutResponse, QObject *parent = nullptr,
+                    int maxRequestBytes = LocalToolEndpoint::MaxRequestBytes);
     LocalToolServer(Handler handler, int timeoutMs, QJsonObject timeoutResponse, QObject *parent = nullptr,
                     int maxRequestBytes = LocalToolEndpoint::MaxRequestBytes);
     ~LocalToolServer() override;
@@ -28,7 +31,7 @@ private:
     void accept(QLocalSocket *socket);
     QLocalServer m_server;
     std::unique_ptr<QLockFile> m_lock;
-    Handler m_handler;
+    PeerHandler m_handler;
     int m_timeoutMs;
     int m_maxRequestBytes;
     QJsonObject m_timeoutResponse;

@@ -1,11 +1,14 @@
+#include "WorkspaceArt.h"
 #include "Common/DatabaseCleaner.h"
 #include "DatabaseCleanupWidget.h"
 #include <QApplication>
 #include <QComboBox>
 #include <QDir>
+#include <QEventLoop>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QSysInfo>
 #include <QTableWidget>
 #include <QTimer>
 #include <QDebug>
@@ -31,6 +34,7 @@ public:
     int reads = 0;
     bool failFinalRead = false;
     bool createNewAfterDrop = false;
+    std::function<void(const QString&)> onDrop;
     Catalog read() override
     {
         ++reads;
@@ -41,6 +45,7 @@ public:
     QString drop(const Database& item) override
     {
         dropped.append(item.name);
+        if (onDrop) onDrop(item.name);
         if (item.name == failName) return "Database is in use";
         for (int i = 0; i < catalog.databases.size(); ++i)
             if (catalog.databases.at(i).id == item.id) { catalog.databases.removeAt(i); break; }
@@ -54,6 +59,12 @@ public:
 }
 void runDatabaseCleanerTests()
 {
+    const QString host = QSysInfo::machineHostName().section('.', 0, 0);
+    check(matchesLocalInstance(".", host, {}) && matchesLocalInstance(".\\TEST", host.toLower(), "test"),
+        "local default and named server identities");
+    check(!matchesLocalInstance(".", host + "-remote", {}) && !matchesLocalInstance(".\\TEST", host, "other")
+        && !matchesLocalInstance(".", host, "TEST") && !matchesLocalInstance("192.168.1.211", host, {}),
+        "a redirected endpoint cannot pass the local identity check");
     for (const auto& name : {"master", "tempdb", "model", "msdb", "MSSQLSYSTEMRESOURCE", "Distribution"}) {
         const auto item = database(10, name);
         check(!isUserDatabase(item) && dropSql(item).isEmpty(), "system names must never produce deletion SQL");
@@ -193,8 +204,7 @@ void runDatabaseCleanupWidgetTests()
     const QString screenshotDir = QCoreApplication::arguments().value(1);
     if (!screenshotDir.isEmpty()) {
         QDir().mkpath(screenshotDir);
-        QFile style(":/Resource/qss/workspace.css");
-        if (style.open(QIODevice::ReadOnly)) widget.setStyleSheet(QString::fromUtf8(style.readAll()));
+        widget.setStyleSheet(WorkspaceArt::defaultStyleSheet());
         widget.setAttribute(Qt::WA_DontShowOnScreen);
         widget.resize(1000, 700);
         widget.show();
@@ -212,5 +222,82 @@ void runDatabaseCleanupWidgetTests()
     catalog.databases.clear();
     widget.displayCatalog(catalog);
     check(!widget.m_selectAll->isEnabled() && !widget.m_delete->isEnabled(), "empty catalog disables selection actions");
+    widget.m_target->setCurrentIndex(widget.m_target->findData("192.168.1.211"));
+    check(widget.m_target->currentData().toString() == "192.168.1.211", "test starts on remote selection");
+    QStringList opened, dropped;
+    bool stopAfterFirst = false;
+    widget.m_discoverLocal = []() {
+        return QStringList{".", ".\\TEST", ".\\test", ".\\OFFLINE", ".\\EMPTY", "192.168.1.211", ""};
+    };
+    widget.m_openLocal = [&](const QString& endpoint) {
+        opened.append(endpoint);
+        auto session = std::make_unique<FakeSession>();
+        session->catalog.localInstance = endpoint;
+        session->catalog.server = "machine" + endpoint.mid(1);
+        if (endpoint == ".\\OFFLINE") session->catalog.error = "unavailable";
+        else if (endpoint != ".\\EMPTY") session->catalog.databases = {database(10, "same_name")};
+        if (endpoint == ".\\TEST") session->failName = "same_name";
+        session->onDrop = [&, endpoint](const QString& name) {
+            dropped << endpoint + "/" + name;
+            if (stopAfterFirst) widget.m_cancel->store(true);
+        };
+        return session;
+    };
+    auto runBatch = [&](bool accept, bool expectDialog) {
+        opened.clear();
+        dropped.clear();
+        QEventLoop loop;
+        QTimer poll;
+        bool seen = false;
+        QObject::connect(&poll, &QTimer::timeout, [&]() {
+            if (auto* dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                check(!seen && expectDialog && dialog->text().contains("2 个本地实例")
+                    && dialog->text().contains(".\\OFFLINE") && dialog->detailedText().count("same_name") == 2
+                    && !dialog->detailedText().contains("192.168.1.211"), "one local-only confirmation with skipped instances");
+                check(dialog->defaultButton() == dialog->escapeButton() && dialog->buttonRole(dialog->defaultButton()) == QMessageBox::RejectRole,
+                    "cancel is the safe default");
+                seen = true;
+                for (auto* button : dialog->buttons()) {
+                    if (dialog->buttonRole(button) == (accept ? QMessageBox::DestructiveRole : QMessageBox::RejectRole)) {
+                        button->click();
+                        break;
+                    }
+                }
+            } else if (!widget.m_busy) loop.quit();
+        });
+        QTimer::singleShot(10000, &loop, []() { qFatal("local cleanup timed out"); });
+        widget.m_clearLocal->click();
+        check(!widget.m_clearLocal->isEnabled() && !widget.m_target->isEnabled() && widget.m_stop->isEnabled(),
+            "batch locks controls and allows stop during scan");
+        poll.start(5);
+        loop.exec();
+        check(seen == expectDialog && !widget.m_worker && widget.m_clearLocal->isEnabled() && !widget.m_delete->isEnabled(),
+            "batch leaves no active worker or reusable selection");
+    };
+    const QStringList localEndpoints = {".", ".\\TEST", ".\\OFFLINE", ".\\EMPTY"};
+    runBatch(false, true);
+    check(opened == localEndpoints && dropped.isEmpty(), "cancel never reopens sessions or drops databases");
+    runBatch(true, true);
+    check(opened == localEndpoints + QStringList({".", ".\\TEST"})
+        && dropped == QStringList({"./same_name", ".\\TEST/same_name"}), "only confirmed nonempty local instances are reopened");
+    check(widget.m_table->item(0, 3)->text() == QStringLiteral("已删除")
+        && widget.m_table->item(1, 3)->text().contains("in use") && widget.m_table->item(2, 3)->text().contains("unavailable")
+        && widget.m_status->text().contains(QStringLiteral("1 个实例读取失败")),
+        "identical names on different instances have independent results");
+    stopAfterFirst = true;
+    runBatch(true, true);
+    check(opened == localEndpoints + QStringList({"."}) && dropped.size() == 1
+        && widget.m_table->item(1, 3)->text() == QStringLiteral("未执行"), "stop prevents opening later instances");
+    widget.m_discoverLocal = []() { return QStringList{".\\EMPTY", ".\\OFFLINE"}; };
+    runBatch(false, false);
+    check(opened.size() == 2 && dropped.isEmpty() && widget.m_table->rowCount() == 2,
+        "empty and unreachable instances are reported without a deletion prompt");
+    widget.m_discoverLocal = []() { return QStringList{"192.168.1.211"}; };
+    runBatch(false, false);
+    check(opened.isEmpty() && dropped.isEmpty(), "no local instances never falls back to remote or default");
+    widget.m_target->setCurrentIndex(namedIndex);
+    check(!widget.m_selectAll->isHidden() && widget.m_table->horizontalHeaderItem(1)->text() == QStringLiteral("状态"),
+        "switching back to a single instance restores the selection table");
+    std::puts("PASS: local bulk cleanup, remote exclusion, skipped instances, same names, confirmation and cancellation");
     std::puts("PASS: database selection UI, select all, deselect all, selection count, confirmation scope, cancel, busy and refresh");
 }

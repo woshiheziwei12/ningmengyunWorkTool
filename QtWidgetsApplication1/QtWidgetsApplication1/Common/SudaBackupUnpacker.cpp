@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <vector>
+#include <algorithm>
 
 #pragma comment(lib, "cabinet.lib")
 
@@ -116,6 +118,148 @@ static bool publishSudaOutput(SudaTemporaryFile& output, const std::wstring& des
     }
     output.path.clear();
     return true;
+}
+
+// SDF is a single-volume ZIP containing a native SQL backup and optional metadata.
+// Read only the two known root members; never turn an archive name into a path.
+static SudaUnpackResult unpackSudaZip(HANDLE input, const std::wstring& destination,
+    std::uint64_t limit, const std::function<bool()>& cancel)
+{
+    SudaUnpackResult result;
+    result.error = "SDF ZIP 目录、成员或压缩数据无效（不支持加密、分卷、ZIP64 和数据描述符）。";
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(input, &size) || size.QuadPart < 22) return result;
+    const auto readAt = [&](std::uint64_t offset, unsigned char* data, DWORD length) {
+        if (offset > static_cast<std::uint64_t>(size.QuadPart)
+            || length > static_cast<std::uint64_t>(size.QuadPart) - offset) return false;
+        LARGE_INTEGER position; position.QuadPart = offset;
+        DWORD count = 0;
+        return SetFilePointerEx(input, position, nullptr, FILE_BEGIN)
+            && readSudaBytes(input, data, length, count) && count == length;
+    };
+    const auto u16 = [](const unsigned char* p) -> std::uint32_t { return p[0] | (std::uint32_t(p[1]) << 8); };
+    const auto u32 = [](const unsigned char* p) -> std::uint32_t {
+        return p[0] | (std::uint32_t(p[1]) << 8) | (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
+    };
+    const auto tailSize = static_cast<DWORD>((std::min)(size.QuadPart, LONGLONG(65557)));
+    std::vector<unsigned char> tail(tailSize);
+    if (!readAt(size.QuadPart - tailSize, tail.data(), tailSize)) return result;
+    int end = int(tailSize) - 22;
+    for (; end >= 0; --end)
+        if (u32(tail.data() + end) == 0x06054b50 && end + 22 + u16(tail.data() + end + 20) == tailSize) break;
+    if (end < 0) return result;
+    const auto* eocd = tail.data() + end;
+    const auto entries = u16(eocd + 10);
+    const std::uint64_t central = u32(eocd + 16), centralSize = u32(eocd + 12);
+    if (u16(eocd + 4) || u16(eocd + 6) || u16(eocd + 8) != entries || entries < 1 || entries > 2
+        || central + centralSize != std::uint64_t(size.QuadPart - tailSize + end)) return result;
+    struct Member {
+        std::string name;
+        std::uint32_t flags, method, crc, packed, unpacked, offset;
+        std::uint64_t payload;
+    };
+    std::vector<Member> members;
+    std::uint64_t cursor = central;
+    bool foundBackup = false, foundInfo = false;
+    for (unsigned i = 0; i < entries; ++i) {
+        unsigned char h[46];
+        if (!readAt(cursor, h, sizeof(h)) || u32(h) != 0x02014b50) return result;
+        const auto length = u16(h + 28);
+        Member m;
+        m.flags = u16(h + 8); m.method = u16(h + 10); m.crc = u32(h + 16);
+        m.packed = u32(h + 20); m.unpacked = u32(h + 24); m.offset = u32(h + 42);
+        const auto next = cursor + 46 + length + u16(h + 30) + u16(h + 32);
+        if (next > central + centralSize || length > 12 || !length || u16(h + 34)
+            || (m.flags & ~0x0806u) || (m.method != 0 && m.method != 8)
+            || m.packed == 0xffffffffu || m.unpacked == 0xffffffffu || m.offset == 0xffffffffu) return result;
+        unsigned char name[12];
+        if (!readAt(cursor + 46, name, length)) return result;
+        m.name.assign(reinterpret_cast<char*>(name), length);
+        if (m.name == "SDACCSET.SDB" && !foundBackup) foundBackup = true;
+        else if (m.name == "ACCSETINFO" && !foundInfo) foundInfo = true;
+        else return result;
+        if ((m.name == "SDACCSET.SDB" && (m.unpacked < 4 || m.unpacked > limit))
+            || (m.name == "ACCSETINFO" && m.unpacked > 65536)) {
+            result.error = "SDF 成员大小超出限制。"; return result;
+        }
+        members.push_back(m); cursor = next;
+    }
+    if (!foundBackup || cursor != central + centralSize) return result;
+    std::sort(members.begin(), members.end(), [](const Member& a, const Member& b) { return a.offset < b.offset; });
+    cursor = 0;
+    for (auto& m : members) {
+        unsigned char h[30], name[12];
+        if (m.offset != cursor || !readAt(cursor, h, sizeof(h)) || u32(h) != 0x04034b50
+            || u16(h + 6) != m.flags || u16(h + 8) != m.method || u32(h + 14) != m.crc
+            || u32(h + 18) != m.packed || u32(h + 22) != m.unpacked || u16(h + 26) != m.name.size()
+            || !readAt(cursor + 30, name, u16(h + 26))
+            || std::memcmp(name, m.name.data(), m.name.size())) return result;
+        m.payload = cursor + 30 + m.name.size() + u16(h + 28);
+        cursor = m.payload + m.packed;
+        if (cursor > central) return result;
+    }
+    if (cursor != central) return result;
+    SudaTemporaryFile output;
+    if (!createSudaOutput(destination, output)) {
+        result.error = sudaWindowsError("无法创建输出临时文件"); return result;
+    }
+    for (const auto& m : members) {
+        SudaInflateStream inflater;
+        if (m.method == 8) {
+            if (inflateInit2(&inflater.stream, -MAX_WBITS) != Z_OK) return result;
+            inflater.initialized = true;
+        }
+        std::array<unsigned char, 65536> packed, decoded;
+        std::uint64_t consumed = 0, written = 0;
+        uLong crc = crc32(0, Z_NULL, 0);
+        std::string signature;
+        bool finished = false;
+        while (consumed < m.packed) {
+            if (cancel && cancel()) { result.error = "已取消解包。"; return result; }
+            const auto chunk = static_cast<DWORD>((std::min)(std::uint64_t(packed.size()), m.packed - consumed));
+            if (!readAt(m.payload + consumed, packed.data(), chunk)) return result;
+            consumed += chunk;
+            inflater.stream.next_in = packed.data(); inflater.stream.avail_in = chunk;
+            do {
+                if (cancel && cancel()) { result.error = "已取消解包。"; return result; }
+                DWORD count = chunk;
+                const unsigned char* bytes = packed.data();
+                if (m.method == 8) {
+                    inflater.stream.next_out = decoded.data(); inflater.stream.avail_out = static_cast<uInt>(decoded.size());
+                    const auto prior = inflater.stream.avail_in;
+                    const int status = inflate(&inflater.stream, Z_NO_FLUSH);
+                    count = static_cast<DWORD>(decoded.size()) - inflater.stream.avail_out; bytes = decoded.data();
+                    if (status != Z_OK && status != Z_STREAM_END && status != Z_BUF_ERROR) return result;
+                    finished = status == Z_STREAM_END;
+                    if (!finished && !count && prior == inflater.stream.avail_in) {
+                        if (!prior) break;
+                        return result;
+                    }
+                } else inflater.stream.avail_in = 0;
+                if (written + count > m.unpacked) return result;
+                written += count; crc = crc32(crc, bytes, count);
+                if (m.name == "SDACCSET.SDB") {
+                    signature.append(reinterpret_cast<const char*>(bytes), (std::min)(std::size_t(count), 4 - signature.size()));
+                    if (signature.size() == 4 && signature != "TAPE") {
+                        result.error = "SDF 内 SDACCSET.SDB 不是 SQL Server 备份。"; return result;
+                    }
+                    DWORD saved = 0;
+                    if (count && (!WriteFile(output.file.value, bytes, count, &saved, nullptr) || saved != count)) {
+                        result.error = sudaWindowsError("无法写入解包文件"); return result;
+                    }
+                }
+                if (finished) break;
+            } while (inflater.stream.avail_in || (m.method == 8 && !inflater.stream.avail_out));
+            if (finished) break;
+        }
+        if (written != m.unpacked || consumed != m.packed || crc != m.crc
+            || (m.method == 8 && (!finished || inflater.stream.avail_in))) return result;
+        if (m.name == "SDACCSET.SDB") result.outputBytes = written;
+    }
+    if (cancel && cancel()) { result.error = "已取消解包。"; return result; }
+    if (!publishSudaOutput(output, destination, result)) return result;
+    result.success = true; result.error.clear();
+    return result;
 }
 
 namespace
@@ -301,14 +445,27 @@ static SudaUnpackResult unpackSuperData(HANDLE input, const std::wstring& destin
 {
     SudaUnpackResult result;
     LARGE_INTEGER position; position.QuadPart = sizeof("SuperData SQLServer Backup File") - 1;
-    unsigned char version[2]; DWORD count = 0;
-    std::uint32_t cabSize = 0;
+    unsigned char versionBytes[2]; DWORD count = 0;
     if (!SetFilePointerEx(input, position, nullptr, FILE_BEGIN)
-        || !readSudaBytes(input, version, 2, count) || count != 2 || version[0] != 1 || version[1] != 0
+        || !readSudaBytes(input, versionBytes, 2, count) || count != 2)
+    {
+        result.error = "SuperData 文件头不完整，无法读取版本号。";
+        return result;
+    }
+    const unsigned version = versionBytes[0] | (unsigned(versionBytes[1]) << 8);
+    if (version != 1 && version != 2)
+    {
+        result.error = "不支持的 SuperData 文件头版本：" + std::to_string(version) + "。";
+        return result;
+    }
+    // V2 has one extra DWORD before the three length-prefixed strings.
+    std::uint32_t v2HeaderField = 0;
+    std::uint32_t cabSize = 0;
+    if ((version == 2 && !readCabUint32(input, v2HeaderField))
         || !readCabString(input, result.product) || !readCabString(input, result.accountCode)
         || !readCabString(input, result.accountName) || !readCabUint32(input, cabSize))
     {
-        result.error = "SuperData 文件头不完整、版本不支持或字段长度无效。";
+        result.error = "SuperData 文件头不完整或字段格式无效。";
         return result;
     }
     LARGE_INTEGER zero = {}, offset = {}, size = {};
@@ -400,6 +557,8 @@ SudaUnpackResult SudaBackupUnpacker::unpack(
         return result;
     }
     const char superDataSignature[] = "SuperData SQLServer Backup File";
+    if (count >= 4 && std::memcmp(header.data(), "PK\x03\x04", 4) == 0)
+        return unpackSudaZip(input.value, destinationPath, maxOutputBytes, isCancelled);
     if (count >= sizeof(superDataSignature) - 1
         && std::memcmp(header.data(), superDataSignature, sizeof(superDataSignature) - 1) == 0)
         return unpackSuperData(input.value, destinationPath, maxOutputBytes, isCancelled);

@@ -1,4 +1,5 @@
 #include "toolcommands.h"
+#include "Common/counterpartyconversion.h"
 #include "cliarguments.h"
 #include "cliresult.h"
 #include "Common/WecomBrowser.h"
@@ -7,6 +8,7 @@
 #include "Common/WecomDocumentReader.h"
 #include "Common/LocalToolEndpoint.h"
 #include "Common/access2003converter.h"
+#include "Common/LixinBackupConverter.h"
 
 #include <QDir>
 #include <QDialog>
@@ -132,6 +134,18 @@ CliResult callLocalTool(const QString &command, const QString &service, const QJ
     return measured(localFailure(command, "invalid_response", QStringLiteral("桌面工具返回的响应缺少业务数据。")));
 }
 
+CliResult runCounterpartyCommand(const CliArguments &args)
+{
+    const QString command = "packages.convert-counterparties";
+    const QString invalid = validateOptions(args, {}, {"input", "output-dir"});
+    if (!invalid.isEmpty() || args.values("input").size() != 1 || args.value("output-dir").trimmed().isEmpty())
+        return CliResult::failure(command, "ARGUMENT_ERROR", invalid.isEmpty()
+            ? QStringLiteral("请指定一个 --input 文件及 --output-dir 输出目录。") : invalid, ExitArgumentError);
+    const auto result = CounterpartyConversion::convertFile(args.value("input"), args.value("output-dir"));
+    return result.ok ? CliResult::success(command, result.toJson())
+        : CliResult::failure(command, "CONVERSION_FAILED", result.error, ExitDataError);
+}
+
 CliResult runEditorCommand(const CliArguments &args)
 {
     const auto action = args.positionals().last();
@@ -151,6 +165,24 @@ CliResult runEditorCommand(const CliArguments &args)
         return localFailure(command, "invalid_url", QStringLiteral("请提供完整的企业微信 HTTPS 文档分享链接。"));
     QJsonObject request{{"protocolVersion",LocalToolEndpoint::ProtocolVersion},{"action",action},{"url",url.toString(QUrl::FullyEncoded)}};
     return callLocalTool(command, "WecomEditor", request, 35000);
+}
+
+CliResult runDiagnostics(const CliArguments &args)
+{
+    const QString command = "diagnostics.data";
+    const auto error = validateOptions(args, {}, {"input"});
+    if (!error.isEmpty() || args.values("input").size() != 1 || args.has("http-env"))
+        return localFailure(command, "invalid_request", QStringLiteral("请传 --input JSON文件或 --input - 。"));
+    QFile input(args.value("input"));
+    if (!(args.value("input") == "-" ? input.open(stdin,QIODevice::ReadOnly) : input.open(QIODevice::ReadOnly)))
+        return localFailure(command,"file_error",QStringLiteral("无法打开请求。"));
+    auto request = QJsonDocument::fromJson(input.read(LocalToolEndpoint::MaxRequestBytes + 1)).object();
+    if (input.error() != QFileDevice::NoError || !input.atEnd() || request.isEmpty() || request.contains("protocolVersion"))
+        return localFailure(command,"invalid_request",QStringLiteral("需要单个 JSON 对象。"));
+    request["protocolVersion"] = LocalToolEndpoint::ProtocolVersion;
+    if (QJsonDocument(request).toJson(QJsonDocument::Compact).size() + 1 > LocalToolEndpoint::MaxRequestBytes)
+        return localFailure(command,"invalid_request",QStringLiteral("请求超过 8 KiB。"));
+    return callLocalTool(command,"Diagnostics",request,1810000);
 }
 
 CliResult runDataCommand(const CliArguments &args)
@@ -384,6 +416,7 @@ CliResult runPackagesCommand(const CliArguments &args, const QString &command)
     QStringList options{"http-env", "timeout-ms"};
     if (upload) options << "input" << "as-name" << "as-id" << "zip-file-name" << "edition" << "expected-importer";
     if (status) options << "import-id";
+    if (command == "packages.importing") options << "importer";
     const QString error = validateOptions(args, flags, options);
     if (!error.isEmpty()) return CliResult::failure(command, "ARGUMENT_ERROR", error, ExitArgumentError);
     QString environment = args.value("http-env");
@@ -400,6 +433,7 @@ CliResult runPackagesCommand(const CliArguments &args, const QString &command)
 
     QJsonObject request{{"protocolVersion", LocalToolEndpoint::ProtocolVersion}, {"environment", environment},
         {"action", command.section('.', -1)}};
+    if (args.has("importer")) request["importerAddress"] = args.value("importer").trimmed();
     if (!upload && !status) return callLocalTool(command, "Packages", request, timeout);
     if (upload) {
         const QString path = args.value("input");
@@ -513,6 +547,23 @@ CliResult runBakCommand(const CliArguments &args, const QString &action)
 }
 
 // Keeps input-discovery failures and converter outcomes in the same item format.
+CliResult runLixinCommand(const CliArguments &args)
+{
+    const QString command = "access.lixin";
+    auto error = validateOptions(args, {}, {"input", "output-dir"});
+    if (error.isEmpty() && (args.values("input").size() != 1 || args.value("input").trimmed().isEmpty()
+                            || args.value("output-dir").trimmed().isEmpty()))
+        error = QStringLiteral("请指定一个 --input 备份文件和 --output-dir 输出目录。");
+    if (!error.isEmpty()) return CliResult::failure(command, "ARGUMENT_ERROR", error, ExitArgumentError);
+    const auto result = LixinBackup::convert(args.value("input"), args.value("output-dir"));
+    if (!result.error.isEmpty())
+        return CliResult::failure(command, "CONVERSION_FAILED", result.error, ExitDataError);
+    return CliResult::success(command, {{"mainFile", result.mainFile}, {"accountFile", result.accountFile},
+        {"accountId", result.accountId}, {"accountName", result.accountName}, {"tables", result.tables},
+        {"emptyTables", QJsonArray::fromStringList(result.emptyTables)}, {"balances", result.balances},
+        {"vouchers", result.vouchers}, {"entries", result.entries}});
+}
+
 QJsonObject accessItemResult(const Access2003ConversionItem &item)
 {
     QJsonArray warnings;
@@ -615,6 +666,10 @@ QJsonArray toolCommandHelp()
                 {"--timeout-ms", QStringLiteral("desktop 模式的等待上限，默认 5000 毫秒。")}}},
             {"examples", QJsonArray{".\\LemonWorkToolCli.exe auth cookie",
                 ".\\LemonWorkToolCli.exe auth cookie --source desktop --http-env Dev2"}}},
+        QJsonObject{{"name","diagnostics data"},{"usage","diagnostics data --input REQUEST.json|-"},
+            {"summary",QStringLiteral("通过工作台按日期列出和批量下载排查包，也可读取问题资料或检查配置。")},
+            {"options",QJsonObject{{"--input",QStringLiteral("UTF-8 JSON。list 按 date（默认北京时间今天）和 mobile 片段查询，batch 按 date 和 packageIds 下载。issue 按 number 取工单，可传 attachmentsOnly。manual 用 fileName 精确下载或用 number 查手动包。download 按任务查自动包。status 检查配置。")}}},
+            {"examples",QJsonArray{".\\LemonWorkToolCli.exe diagnostics data --input request.json"}}},
         QJsonObject{{"name","wecom editor open"},{"usage","wecom editor open (--url URL | --url-stdin)"},
             {"summary",QStringLiteral("在已运行的工作台打开当前账号的官方文档编辑器。直接传任意文档分享链接。")},
             {"examples",QJsonArray{"$link | .\\LemonWorkToolCli.exe wecom editor open --url-stdin"}}},
@@ -649,11 +704,22 @@ QJsonArray toolCommandHelp()
                 {"--url-stdin", QStringLiteral("从标准输入读取一行 UTF-8 链接，用于验证扫码授权。")},
                 {"--timeout-ms", QStringLiteral("等待上限，默认 180000 毫秒。")}}},
             {"examples", QJsonArray{".\\LemonWorkToolCli.exe wecom login"}}},
+        QJsonObject{{"name", "packages convert-counterparties"}, {"usage", "packages convert-counterparties --input FILE --output-dir DIR"},
+            {"summary", QStringLiteral("离线将往来单位合并到客户和供应商，按科目名称修改辅助类别，同步期初、凭证等相关引用；金额、年份不变，生成新文件。")},
+            {"options", QJsonObject{{"--input", QStringLiteral("AccountSet.json 或包含唯一 AccountSet.json 的导账 ZIP；不支持加密恢复备份。")},
+                {"--output-dir", QStringLiteral("输出目录。保留源文件及 ZIP 附件，不覆盖同名文件。没有往来单位时不生成输出。")}}},
+            {"examples", QJsonArray{"LemonWorkToolCli.exe packages convert-counterparties --input AccountSet.json --output-dir converted"}}},
         QJsonObject{{"name", "packages target"}, {"usage", "packages target --http-env Pro|Dev2 [--timeout-ms MS]"},
             {"summary", QStringLiteral("核对后台工作助手此环境的实际专业版导账地址。")},
             {"options", QJsonObject{{"--http-env", QStringLiteral("必填，须与工作助手当前环境一致。")},
                 {"--timeout-ms", QStringLiteral("单次查询默认等待 35000 毫秒。")}}},
             {"examples", QJsonArray{".\\LemonWorkToolCli.exe packages target --http-env Dev2"}}},
+        QJsonObject{{"name", "packages importing"}, {"usage", "packages importing --http-env Pro|Dev2 [--importer ADDRESS] [--timeout-ms MS]"},
+            {"summary", QStringLiteral("查询本次请求命中的导账服务实例，返回正在处理的账套数 count 和任务标识列表 importIds。")},
+            {"options", QJsonObject{{"--http-env", QStringLiteral("必填，须与工作助手当前环境一致。")},
+                {"--importer", QStringLiteral("工作助手当前环境下可选的专业版导账服务完整地址，默认使用该环境的主地址。")},
+                {"--timeout-ms", QStringLiteral("单次查询默认等待 35000 毫秒。")}}},
+            {"examples", QJsonArray{".\\LemonWorkToolCli.exe packages importing --http-env Dev2"}}},
         QJsonObject{{"name", "packages upload"}, {"usage", "packages upload --http-env Pro|Dev2 --input FILE [--expected-importer ADDRESS] [--timeout-ms MS] [--as-name NAME] [--as-id ID] [--zip-file-name NAME] [--edition professional]"},
             {"summary", QStringLiteral("用后台工作助手的当前登录会话提交专业版账套 ZIP，返回导入任务 ID。")},
             {"options", QJsonObject{{"--http-env", QStringLiteral("必填。Pro 为正式环境，Dev2 为测试环境，须与工具当前登录环境一致。")},
@@ -676,7 +742,7 @@ QJsonArray toolCommandHelp()
         QJsonObject{{"name", "bak inspect"}, {"usage", "bak inspect --input FILE|DIR [--platform PLATFORM] [--instance INSTANCE] [--staging-dir DIR] [--timeout-ms MS]"},
             {"summary", QStringLiteral("通过后台工作助手读取指定恢复链路的备份清单。")},
             {"options", QJsonObject{{"--input", QStringLiteral("与所选平台匹配的备份文件或目录。通用 BAK 在目录内递归查找 .bak。")},
-                {"--platform", QStringLiteral("bak（默认）、t3、u8、tplus、kis-pro、inspur、xinzhongda、suda-3000-pro、suda-3000-std、suda-v3-industrial、suda-v3、suda-v5、suda-v7、suda-5000-pro、suda-7000。")},
+                {"--platform", QStringLiteral("bak（默认）、t3（用友 T3/T6，别名 t6）、u8、tplus、kis-pro、inspur、xinzhongda、qiyou3e（企友 3E ZIP / BAK，本机恢复）、jinsui（航天金穗财税通 .001/.temp，数据重建）、suda-3000（自动识别并登记）、suda-5000（5000 恢复并登记）、suda-3000-pro、suda-3000-std、suda-v3-industrial、suda-v3、suda-v5、suda-v7、suda-5000-pro、suda-7000。")},
                 {"--instance", QStringLiteral("平台恢复可在读取时指定本机实例。默认使用 .，或唯一发现的命名实例。通用 BAK 在 restore 指定。")},
                 {"--staging-dir", QStringLiteral("SQL Server 服务可读取的暂存目录，默认沿用工作助手配置。")},
                 {"--timeout-ms", QStringLiteral("等待清单的上限，默认 310000 毫秒。")}}},
@@ -696,6 +762,11 @@ QJsonArray toolCommandHelp()
             {"options", QJsonObject{{"--job-id", QStringLiteral("bak restore 返回的 jobId，省略时查最近任务。")},
                 {"--timeout-ms", QStringLiteral("单次查询默认等待 5000 毫秒。")}}},
             {"examples", QJsonArray{".\\LemonWorkToolCli.exe bak status --job-id $restore.data.jobId"}}},
+        QJsonObject{{"name", "access lixin"}, {"usage", "access lixin --input FILE --output-dir DIR"},
+            {"summary", QStringLiteral("将利信单账套 LBK 转为导账用 LexsenMain.mdb 和 LX编号.mdb。emptyTables 列出为查询补建的空表。")},
+            {"options", QJsonObject{{"--input", QStringLiteral("利信 .LBK 文件（zlx 版本 1）。")},
+                {"--output-dir", QStringLiteral("在该目录下新建“备份文件名_MDB”子目录，拒绝覆盖。")}}},
+            {"examples", QJsonArray{".\\LemonWorkToolCli.exe access lixin --input 'D:\\input\\sample.LBK' --output-dir 'D:\\output'"}}},
         QJsonObject{{"name", "access convert"}, {"usage", "access convert --input PATH [--input PATH ...] --output-dir DIR [--mode MODE] [--no-recursive] [--password-stdin]"},
             {"summary", QStringLiteral("批量转换 AIS、AIY、MDB，在输出目录生成 Access 2002–2003 格式文件。")},
             {"options", QJsonObject{{"--input", QStringLiteral("输入文件或目录，可重复。目录默认递归扫描。")},
@@ -736,17 +807,21 @@ CliResult runToolCommand(const CliArguments &args)
 {
     const QString name = args.positionals().join(' ');
     if (name == "wecom data") return runDataCommand(args);
+    if (name == "diagnostics data") return runDiagnostics(args);
     if (name == "wecom editor open") return runEditorCommand(args);
     if (name == "wecom status") return runWecomCommand(args, "wecom.status");
     if (name == "wecom documents list") return runWecomCommand(args, "wecom.documents.list");
     if (name == "wecom read") return runWecomCommand(args, "wecom.read");
     if (name == "wecom login") return runWecomCommand(args, "wecom.login");
+    if (name == "packages convert-counterparties") return runCounterpartyCommand(args);
     if (name == "packages target") return runPackagesCommand(args, "packages.target");
+    if (name == "packages importing") return runPackagesCommand(args, "packages.importing");
     if (name == "packages upload") return runPackagesCommand(args, "packages.upload");
     if (name == "packages status") return runPackagesCommand(args, "packages.status");
     if (name == "bak inspect") return runBakCommand(args, "inspect");
     if (name == "bak restore") return runBakCommand(args, "restore");
     if (name == "bak status") return runBakCommand(args, "status");
     if (name == "access convert") return runAccessCommand(args);
+    if (name == "access lixin") return runLixinCommand(args);
     return CliResult::failure(args.commandPath(), "NOT_IMPLEMENTED", QStringLiteral("命令不存在，请使用 help 查询。"), ExitNotImplemented);
 }

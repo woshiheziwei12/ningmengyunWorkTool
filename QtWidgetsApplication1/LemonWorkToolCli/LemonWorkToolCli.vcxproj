@@ -100,6 +100,8 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="..\QtWidgetsApplication1\Common\counterpartyconversion.cpp" />
+    <ClInclude Include="..\QtWidgetsApplication1\Common\counterpartyconversion.h" />
     <QtRcc Include="..\QtWidgetsApplication1\themestyle.qrc" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="cliarguments.cpp" />
@@ -120,6 +122,11 @@
     <ClCompile Include="..\QtWidgetsApplication1\Common\WecomDocumentData.cpp" />
     <ClCompile Include="..\QtWidgetsApplication1\Common\WecomDocumentReader.cpp" />
     <ClCompile Include="..\QtWidgetsApplication1\Common\WecomSessionStore.cpp" />
+    <ClInclude Include="..\QtWidgetsApplication1\Common\LixinBackupConverter.h" />
+    <ClCompile Include="..\QtWidgetsApplication1\Common\LixinBackupConverter.cpp">
+      <MultiProcessorCompilation>false</MultiProcessorCompilation>
+      <AdditionalIncludeDirectories>$(CommonProgramFiles)\System\ado;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
     <ClCompile Include="..\QtWidgetsApplication1\Common\access2003converter.cpp" />
     <ClCompile Include="..\QtWidgetsApplication1\Common\Jet3Recovery.cpp" />
     <ClCompile Include="..\QtWidgetsApplication1\Common\logger.cpp" />

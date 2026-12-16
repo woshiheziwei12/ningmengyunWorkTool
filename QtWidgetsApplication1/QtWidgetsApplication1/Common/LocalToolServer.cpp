@@ -7,6 +7,7 @@
 #include <QLockFile>
 #include <QPointer>
 #include <QTimer>
+#include <qt_windows.h>
 
 namespace {
 constexpr int MaxClients = 8;
@@ -20,6 +21,12 @@ struct RequestFrame {
 }
 
 LocalToolServer::LocalToolServer(Handler handler, int timeoutMs, QJsonObject timeoutResponse, QObject *parent, int maxRequestBytes)
+    : LocalToolServer([handler=std::move(handler)](const QJsonObject &request, Reply reply, quint32) {
+          handler(request, std::move(reply));
+      }, timeoutMs, std::move(timeoutResponse), parent, maxRequestBytes)
+{}
+
+LocalToolServer::LocalToolServer(PeerHandler handler, int timeoutMs, QJsonObject timeoutResponse, QObject *parent, int maxRequestBytes)
     : QObject(parent), m_handler(std::move(handler)), m_timeoutMs(timeoutMs), m_maxRequestBytes(maxRequestBytes), m_timeoutResponse(std::move(timeoutResponse))
 {
     m_server.setSocketOptions(QLocalServer::UserAccessOption);
@@ -114,7 +121,9 @@ void LocalToolServer::accept(QLocalSocket *socket)
             return;
         }
         QTimer::singleShot(m_timeoutMs, peer, [reply, response = m_timeoutResponse]() { reply(response); });
-        m_handler(document.object(), reply);
+        ULONG pid = 0;
+        if (!GetNamedPipeClientProcessId(reinterpret_cast<HANDLE>(peer->socketDescriptor()), &pid)) pid = 0;
+        m_handler(document.object(), reply, pid);
     };
     connect(socket, &QLocalSocket::readyRead, this, consume);
     if (socket->bytesAvailable()) consume();

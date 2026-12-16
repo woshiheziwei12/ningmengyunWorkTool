@@ -2,6 +2,11 @@
 #include "Common/RestorePreferences.h"
 #include "Common/SqlRestoreRouting.h"
 #include "Common/SqlTargetSelector.h"
+#include "Common/repairinputfileutils.h"
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QMessageBox>
+#include <QMimeData>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
@@ -9,6 +14,7 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QHash>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
@@ -20,6 +26,7 @@
 #include <QTableWidget>
 #include <QThread>
 #include <QVBoxLayout>
+#include <algorithm>
 
 namespace {
 QLineEdit* namedEdit(QWidget* parent, const char* name, const QString& placeholder)
@@ -46,24 +53,36 @@ QString entryError(const BakBackupEntry& entry)
 }
 }
 
-BakRestoreWidget::BakRestoreWidget(QWidget* parent) : QWidget(parent)
+BakRestoreWidget::BakRestoreWidget(QWidget* parent, Mode mode) : QWidget(parent), m_mode(mode)
 {
-    setObjectName(QStringLiteral("bakRestorePage"));
+    const bool suda = isSuda();
+    const bool qiyou = mode == Mode::Qiyou3E;
+    setObjectName(qiyou ? QStringLiteral("qiyouRestorePage") : mode == Mode::Suda5000 ? QStringLiteral("suda5000RestorePage") : suda ? QStringLiteral("suda3000RestorePage") : QStringLiteral("bakRestorePage"));
+    setAcceptDrops(suda || qiyou);
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(16, 16, 16, 16);
-    auto* title = new QLabel(QStringLiteral("BAK 文件恢复"), this);
+    auto* title = new QLabel(mode == Mode::Suda5000 ? QStringLiteral("速达 5000 恢复") : suda ? QStringLiteral("速达 3000 恢复") : QStringLiteral("BAK 文件恢复"), this);
     title->setObjectName(QStringLiteral("labelPageTitle"));
     layout->addWidget(title);
-    auto* intro = new QLabel(QStringLiteral("选择一个 BAK 文件或目录，读取每个备份的数据库名称和 SQL Server 版本，再勾选要恢复的备份。目录扫描包含子目录，不进入目录链接。"), this);
+    auto* intro = new QLabel(suda ? QStringLiteral("选择或拖入速达备份。读取后会自动选择兼容的 SQL Server 实例并填入默认目录。勾选备份集并恢复后，将识别速达版本并登记账套。")
+        : QStringLiteral("选择一个 BAK 文件或目录，读取每个备份的数据库名称和 SQL Server 版本，再勾选要恢复的备份。目录扫描包含子目录，不进入目录链接。"), this);
+    if (qiyou) {
+        title->setText(QStringLiteral("企友 3E 恢复与控制库重建"));
+        intro->setText(QStringLiteral("选择或拖入企友 3E 的 ZIP 或 BAK。勾选要恢复的业务库，工具将在本机重建导账用控制库 CF3E_Admin，登记并核对账套列表。"));
+    }
     intro->setWordWrap(true);
     layout->addWidget(intro);
 
     auto* sourceRow = new QHBoxLayout;
-    m_source = namedEdit(this, "bakSource", QStringLiteral("BAK 文件或包含 BAK 的目录"));
-    m_fileButton = new QPushButton(QStringLiteral("选择 BAK 文件"), this);
+    m_source = namedEdit(this, "bakSource", suda ? QStringLiteral("速达备份文件（.SDF、.SDB、.SDQ、.BAK）") : QStringLiteral("BAK 文件或包含 BAK 的目录"));
+    if (suda || qiyou) m_source->setAcceptDrops(false);
+    if (qiyou) m_source->setPlaceholderText(QStringLiteral("企友 3E 备份（.zip、.bak）"));
+    m_fileButton = new QPushButton(suda ? QStringLiteral("选择速达备份") : QStringLiteral("选择 BAK 文件"), this);
     m_fileButton->setObjectName(QStringLiteral("bakChooseFile"));
     m_directoryButton = new QPushButton(QStringLiteral("选择目录"), this);
     m_directoryButton->setObjectName(QStringLiteral("bakChooseDirectory"));
+    m_directoryButton->setVisible(!suda && !qiyou);
+    if (qiyou) m_fileButton->setText(QStringLiteral("选择企友备份"));
     sourceRow->addWidget(m_source, 1);
     sourceRow->addWidget(m_fileButton);
     sourceRow->addWidget(m_directoryButton);
@@ -72,12 +91,14 @@ BakRestoreWidget::BakRestoreWidget(QWidget* parent) : QWidget(parent)
     auto* stagingRow = new QHBoxLayout;
     stagingRow->addWidget(new QLabel(QStringLiteral("备份暂存"), this));
     m_staging = namedEdit(this, "bakStaging", QStringLiteral("本机暂存目录或自定义 UNC 共享目录"));
-    RestorePreferences::bindStaging(m_staging);
+    if (qiyou) m_staging->setPlaceholderText(QStringLiteral("本机暂存目录（可选）"));
+    else RestorePreferences::bindStaging(m_staging);
     m_stagingButton = new QPushButton(QStringLiteral("选择暂存目录"), this);
     stagingRow->addWidget(m_staging, 1);
     stagingRow->addWidget(m_stagingButton);
     layout->addLayout(stagingRow);
     auto* stagingHint = new QLabel(QStringLiteral("本机优先直接读取源文件；无法访问时使用暂存目录。恢复到 211 时自动使用 \\\\192.168.1.211\\hzw，也可指定 SQL Server 能读取的 UNC 共享目录。修改暂存目录后可重新校验目标。"), this);
+    if (qiyou) stagingHint->setText(QStringLiteral("只提取并校验 ZIP 中的 BAK，忽略其他文件。若本机 SQL Server 无法读取，将使用暂存目录。"));
     stagingHint->setWordWrap(true);
     layout->addWidget(stagingHint);
     m_readButton = new QPushButton(QStringLiteral("1. 读取 BAK 清单与版本"), this);
@@ -91,6 +112,7 @@ BakRestoreWidget::BakRestoreWidget(QWidget* parent) : QWidget(parent)
     form->setRowWrapPolicy(QFormLayout::WrapLongRows);
     m_target = new QComboBox(this);
     m_target->setObjectName(QStringLiteral("bakTargetServer"));
+    if (qiyou) m_target->setProperty("localOnly", true);
     SqlTargetSelector::populate(m_target);
     form->addRow(QStringLiteral("恢复到"), SqlTargetSelector::control(m_target));
     m_auth = new QLabel(this);
@@ -139,12 +161,14 @@ BakRestoreWidget::BakRestoreWidget(QWidget* parent) : QWidget(parent)
 
     auto* paths = new QFormLayout;
     paths->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    m_dataDirectory = namedEdit(this, "bakDataDirectory", QStringLiteral("校验目标后自动填写服务器默认数据目录"));
-    m_logDirectory = namedEdit(this, "bakLogDirectory", QStringLiteral("SQL Server 所在服务器上的日志目录"));
+    m_dataDirectory = namedEdit(this, "bakDataDirectory", QStringLiteral("留空使用所选实例的默认数据目录"));
+    m_logDirectory = namedEdit(this, "bakLogDirectory", QStringLiteral("留空使用所选实例的默认日志目录"));
     paths->addRow(QStringLiteral("服务器数据目录"), m_dataDirectory);
     paths->addRow(QStringLiteral("服务器日志目录"), m_logDirectory);
     layout->addLayout(paths);
-    auto* note = new QLabel(QStringLiteral("按原始备份内容恢复数据库，不添加软件账套登记。同名数据库拒绝覆盖；可修改目标库名。读取失败、差异备份和日志备份保留在清单中，仅完整数据库备份可勾选。"), this);
+    auto* note = new QLabel(suda ? QStringLiteral("目标业务库名使用“前缀_账套标识”。识别成功后登记到同前缀控制库并回读确认。无法唯一识别时保留业务库并提示原因。")
+        : QStringLiteral("按原始备份内容恢复数据库，不添加软件账套登记。同名数据库拒绝覆盖；可修改目标库名。读取失败、差异备份和日志备份保留在清单中，仅完整数据库备份可勾选。"), this);
+    if (qiyou) note->setText(QStringLiteral("同一备份已恢复时，只核对或补建控制库。来源不符的同名库不覆盖。账套名取自业务库 Sys_Zt，仅登记到本工具的 CF3E_Admin.dbo.Zt_Gl，供导账选账。"));
     note->setWordWrap(true);
     layout->addWidget(note);
     m_progress = new QProgressBar(this);
@@ -160,7 +184,7 @@ BakRestoreWidget::BakRestoreWidget(QWidget* parent) : QWidget(parent)
     m_backButton = new QPushButton(QStringLiteral("返回"), this);
     m_stopButton = new QPushButton(QStringLiteral("取消读取"), this);
     m_stopButton->setObjectName(QStringLiteral("bakStop"));
-    m_restoreButton = new QPushButton(QStringLiteral("3. 恢复所选数据库"), this);
+    m_restoreButton = new QPushButton(qiyou ? QStringLiteral("3. 恢复并登记控制库") : QStringLiteral("3. 恢复所选数据库"), this);
     m_restoreButton->setObjectName(QStringLiteral("bakRestore"));
     m_restoreButton->setProperty("flatGreen", true);
     actions->addWidget(m_backButton);
@@ -172,9 +196,9 @@ BakRestoreWidget::BakRestoreWidget(QWidget* parent) : QWidget(parent)
             m_selectAllButton, m_backButton, m_stopButton}) button->setProperty("grayButton", true);
 
     connect(this, &BakRestoreWidget::operationLog, m_log, &QPlainTextEdit::appendPlainText);
-    connect(m_fileButton, &QPushButton::clicked, this, [this]() {
-        const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("选择 BAK 文件"),
-            RestorePreferences::backupDirectory(), QStringLiteral("SQL Server 备份 (*.bak *.BAK)"));
+    connect(m_fileButton, &QPushButton::clicked, this, [this,suda,qiyou]() {
+        const QString path = QFileDialog::getOpenFileName(this, m_fileButton->text(), RestorePreferences::backupDirectory(),
+            qiyou ? QStringLiteral("企友 3E 备份 (*.zip *.bak)") : suda ? QStringLiteral("速达备份 (*.bak *.sdb *.sdq *.sdf);;所有文件 (*)") : QStringLiteral("SQL Server 备份 (*.bak *.BAK)"));
         if (!path.isEmpty()) {
             RestorePreferences::setBackupDirectory(QFileInfo(path).absolutePath());
             m_source->setText(QDir::toNativeSeparators(path));
@@ -198,8 +222,6 @@ BakRestoreWidget::BakRestoreWidget(QWidget* parent) : QWidget(parent)
     connect(m_driver, &QComboBox::currentTextChanged, this, &BakRestoreWidget::targetChanged);
     connect(m_trust, &QCheckBox::toggled, this, &BakRestoreWidget::targetChanged);
     connect(m_table, &QTableWidget::itemChanged, this, [this]() { updateSelectionState(); });
-    connect(m_dataDirectory, &QLineEdit::textChanged, this, &BakRestoreWidget::updateSelectionState);
-    connect(m_logDirectory, &QLineEdit::textChanged, this, &BakRestoreWidget::updateSelectionState);
     connect(m_selectAllButton, &QPushButton::clicked, this, [this]() {
         bool allChecked = true;
         for (int row = 0; row < m_table->rowCount(); ++row)
@@ -248,6 +270,30 @@ bool BakRestoreWidget::eligible(int row) const
     return entry.analysis.success && BakBackupRestorer::isRestorable(entry);
 }
 
+QVector<Qt::CheckState> BakRestoreWidget::defaultChecks(bool singleFile) const
+{
+    QVector<Qt::CheckState> checks(m_batch.entries.size(), Qt::Unchecked);
+    QHash<QString, int> latestByDatabase;
+    for (int row = 0; row < m_batch.entries.size(); ++row) {
+        if (!eligible(row)) continue;
+        if (singleFile) {
+            const auto& backup = m_batch.entries.at(row).analysis.sets.first();
+            const QString name = backup.databaseName.toCaseFolded();
+            const int previous = latestByDatabase.value(name, -1);
+            if (previous >= 0) {
+                const auto& other = m_batch.entries.at(previous).analysis.sets.first();
+                // HEADERONLY finish times use the sortable yyyy-MM-dd HH:mm:ss format.
+                if (backup.backupDate < other.backupDate ||
+                    (backup.backupDate == other.backupDate && backup.position <= other.position)) continue;
+                checks[previous] = Qt::Unchecked;
+            }
+            latestByDatabase.insert(name, row);
+        }
+        checks[row] = Qt::Checked;
+    }
+    return checks;
+}
+
 QVector<BakRestoreSelection> BakRestoreWidget::selections() const
 {
     QVector<BakRestoreSelection> result;
@@ -264,8 +310,6 @@ void BakRestoreWidget::invalidateAnalysis()
     if (m_busy) return;
     m_batch = BakBackupBatch();
     m_table->setRowCount(0);
-    m_dataDirectory->clear();
-    m_logDirectory->clear();
     m_summary->setText(QStringLiteral("点击读取，逐个确认 BAK 来源版本。未读取前不会恢复数据库。"));
     m_progress->setValue(0);
     updateSelectionState();
@@ -311,12 +355,13 @@ void BakRestoreWidget::updateSelectionState()
     if (!validation.isEmpty()) summary += QStringLiteral("；") + validation;
     m_selectionSummary->setText(summary);
     m_restoreButton->setEnabled(!m_busy && !selected.isEmpty() && validation.isEmpty()
-        && checkedAvailable == selected.size() && SqlTargetSelector::hasTarget(m_target)
-        && !m_dataDirectory->text().trimmed().isEmpty() && !m_logDirectory->text().trimmed().isEmpty());
+        && checkedAvailable == selected.size() && SqlTargetSelector::hasTarget(m_target));
 }
 
 void BakRestoreWidget::renderEntries(bool preserveSelection)
 {
+    QSet<QString> files;
+    for (const auto& entry : m_batch.entries) files.insert(entry.sourcePath);
     QVector<Qt::CheckState> checks;
     QStringList names;
     if (preserveSelection) {
@@ -324,16 +369,16 @@ void BakRestoreWidget::renderEntries(bool preserveSelection)
             checks.append(m_table->item(row, Selected) ? m_table->item(row, Selected)->checkState() : Qt::Unchecked);
             names.append(m_table->item(row, TargetDatabase) ? m_table->item(row, TargetDatabase)->text() : QString());
         }
+    } else {
+        checks = defaultChecks(files.size() == 1);
     }
     const QSignalBlocker blocker(m_table);
     m_table->setRowCount(m_batch.entries.size());
     const QFileInfo source(m_source->text().trimmed());
     const QDir sourceDirectory(source.isDir() ? source.absoluteFilePath() : source.absolutePath());
-    QSet<QString> files;
     int readCount = 0;
     for (int row = 0; row < m_batch.entries.size(); ++row) {
         const auto& entry = m_batch.entries.at(row);
-        files.insert(entry.sourcePath);
         const bool known = entry.readError.isEmpty() && entry.analysis.sets.size() == 1;
         if (known) ++readCount;
         const T3BackupSet backup = entry.analysis.sets.isEmpty() ? T3BackupSet() : entry.analysis.sets.first();
@@ -343,6 +388,7 @@ void BakRestoreWidget::renderEntries(bool preserveSelection)
         check->setCheckState(row < checks.size() ? checks.at(row) : Qt::Unchecked);
         m_table->setItem(row, Selected, check);
         QString fileLabel = QDir::toNativeSeparators(sourceDirectory.relativeFilePath(entry.sourcePath));
+        if (!entry.qiyouFileName.isEmpty()) fileLabel = entry.qiyouFileName;
         if (backup.position > 0) fileLabel += QStringLiteral("  [#%1]").arg(backup.position);
         m_table->setItem(row, File, textItem(fileLabel));
         m_table->item(row, File)->setToolTip(QDir::toNativeSeparators(entry.sourcePath));
@@ -361,7 +407,14 @@ void BakRestoreWidget::renderEntries(bool preserveSelection)
     }
     QString summary = QStringLiteral("已列出 %1 个 BAK 文件、%2 个条目，已读取 %3 个备份集的版本。").arg(files.size()).arg(m_batch.entries.size()).arg(readCount);
     if (!m_batch.readerServer.isEmpty()) summary += QStringLiteral("读取实例：%1。恢复目标：%2。").arg(m_batch.readerServer, m_target->currentData().toString());
-    summary += QStringLiteral("兼容级别不等于来源 SQL Server 版本，不能据此降级恢复。");
+    if (m_mode != Mode::Bak && m_batch.error.isEmpty()) {
+        QVector<T3BackupSet> sets;
+        for (const auto& entry : m_batch.entries)
+            if (BakBackupRestorer::isRestorable(entry)) sets.append(entry.analysis.sets.first());
+        if (!sets.isEmpty()) summary += SqlBackupCompatibility::summary(sets);
+    } else if (m_mode == Mode::Bak) {
+        summary += QStringLiteral("兼容级别不等于来源 SQL Server 版本，不能据此降级恢复。");
+    }
     if (!m_batch.error.isEmpty()) summary += QStringLiteral("\n") + m_batch.error;
     m_summary->setText(summary);
     updateSelectionState();
@@ -369,15 +422,10 @@ void BakRestoreWidget::renderEntries(bool preserveSelection)
 
 void BakRestoreWidget::updateTargetPaths()
 {
-    m_dataDirectory->clear();
-    m_logDirectory->clear();
-    for (const auto& entry : m_batch.entries) {
-        if (entry.analysis.success) {
-            m_dataDirectory->setText(entry.analysis.server.dataDirectory);
-            m_logDirectory->setText(entry.analysis.server.logDirectory);
-            break;
-        }
-    }
+    if (!m_dataDirectory->isModified() || m_dataDirectory->text().trimmed().isEmpty())
+        m_dataDirectory->setText(m_batch.targetInfo.dataDirectory);
+    if (!m_logDirectory->isModified() || m_logDirectory->text().trimmed().isEmpty())
+        m_logDirectory->setText(m_batch.targetInfo.logDirectory);
 }
 
 void BakRestoreWidget::targetChanged()
@@ -385,8 +433,10 @@ void BakRestoreWidget::targetChanged()
     if (m_busy) return;
     m_auth->setText(SqlTargetSelector::isRemote(m_target) ? QStringLiteral("本机配置的 SQL Server 账号") : QStringLiteral("Windows 身份验证"));
     m_testButton->setEnabled(SqlTargetSelector::hasTarget(m_target));
-    m_dataDirectory->clear();
-    m_logDirectory->clear();
+    m_dataDirectory->setText({});
+    m_logDirectory->setText({});
+    m_batch.targetInfo = {};
+    m_batch.targetEndpoint.clear();
     if (!m_batch.entries.isEmpty()) testConnection();
     else updateSelectionState();
 }
@@ -407,42 +457,68 @@ void BakRestoreWidget::testConnection()
         return;
     }
     const auto result = std::make_shared<BakBackupBatch>();
-    const auto server = std::make_shared<T3ServerInfo>();
     const auto error = std::make_shared<QString>();
     m_stop = std::make_shared<std::atomic_bool>(false);
     const auto stop = m_stop;
     setBusy(true);
     m_log->appendPlainText(QStringLiteral("正在校验恢复实例，保留清单、勾选与目标库名……"));
-    m_worker = QThread::create([this, options, original, staging, result, server, error, stop]() {
+    m_worker = QThread::create([this, options, original, staging, result, error, stop]() {
         try {
-            if (original.entries.isEmpty()) T3BackupRestorer::testConnection(options, server.get(), error.get());
-            else *result = BakBackupRestorer::validateTarget(original, options, staging,
+            *result = BakBackupRestorer::validateTarget(original, options, staging,
                 [stop]() { return stop->load(); }, [this](const QString& text) { emit operationLog(text); });
         } catch (...) { *error = QStringLiteral("目标校验发生异常，原清单已保留。"); }
     });
     m_worker->setParent(this);
-    connect(m_worker, &QThread::finished, this, [this, original, result, server, error, stop]() {
+    connect(m_worker, &QThread::finished, this, [this, original, result, error, stop]() {
         m_worker = nullptr;
-        if (!original.entries.isEmpty()) {
-            m_batch = error->isEmpty() ? *result : original;
-            if (!error->isEmpty() || stop->load()) {
-                m_batch.error = stop->load() ? QStringLiteral("已取消目标校验，清单已保留。") : *error;
-                for (auto& entry : m_batch.entries) { entry.analysis.success = false; entry.analysis.error = m_batch.error; }
-            }
-            renderEntries(true);
-            updateTargetPaths();
-        } else if (error->isEmpty() && !stop->load()) {
-            m_dataDirectory->setText(server->dataDirectory);
-            m_logDirectory->setText(server->logDirectory);
-            m_log->appendPlainText(QStringLiteral("连接成功：%1 / SQL Server %2").arg(server->name, server->version));
+        m_batch = error->isEmpty() ? *result : original;
+        if (!error->isEmpty() || stop->load()) {
+            m_batch.targetInfo = {};
+            m_batch.error = stop->load() ? QStringLiteral("已取消目标校验，清单已保留。") : *error;
+            for (auto& entry : m_batch.entries) { entry.analysis.success = false; entry.analysis.error = m_batch.error; }
         }
-        if (!error->isEmpty()) m_log->appendPlainText(*error);
+        updateTargetPaths();
+        if (!original.entries.isEmpty()) {
+            renderEntries(true);
+        } else if (m_batch.error.isEmpty()) {
+            m_log->appendPlainText(QStringLiteral("连接成功：%1 / SQL Server %2").arg(m_batch.targetInfo.name, m_batch.targetInfo.version));
+        }
+        if (!m_batch.error.isEmpty()) m_log->appendPlainText(m_batch.error);
         SqlTargetSelector::updateVersionLabels(m_target);
         setBusy(false);
-        emit operationFinished(error->isEmpty() && !stop->load() && (original.entries.isEmpty() || !m_dataDirectory->text().isEmpty()));
+        emit operationFinished(m_batch.error.isEmpty() && (m_batch.entries.isEmpty() ||
+            std::any_of(m_batch.entries.cbegin(), m_batch.entries.cend(), [](const BakBackupEntry& entry) { return entry.analysis.success; })));
     });
     connect(m_worker, &QThread::finished, m_worker, &QObject::deleteLater);
     m_worker->start();
+}
+
+static QString droppedBackup(const QMimeData* mime)
+{
+    const auto urls = mime->urls();
+    if (urls.size() != 1 || !urls.first().isLocalFile()) return {};
+    const QFileInfo file(urls.first().toLocalFile());
+    return file.isFile() ? file.absoluteFilePath() : QString();
+}
+
+void BakRestoreWidget::dragEnterEvent(QDragEnterEvent* event)
+{
+    if (m_mode != Mode::Bak && !m_busy && event->possibleActions().testFlag(Qt::CopyAction)
+        && !droppedBackup(event->mimeData()).isEmpty()) {
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+    }
+}
+
+void BakRestoreWidget::dropEvent(QDropEvent* event)
+{
+    const QString file = droppedBackup(event->mimeData());
+    if (m_mode == Mode::Bak || m_busy || file.isEmpty() || !event->possibleActions().testFlag(Qt::CopyAction)) return;
+    const QString saved = RepairInputFileUtils::copyDroppedFile(file, this);
+    if (saved.isEmpty()) return;
+    m_source->setText(QDir::toNativeSeparators(saved));
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
 }
 
 void BakRestoreWidget::readBackups()
@@ -458,36 +534,53 @@ void BakRestoreWidget::readBackups()
     for (int index = 0; index < m_target->count(); ++index) endpoints.append(m_target->itemData(index).toString());
     const auto candidates = SqlRestoreRouting::candidates(options, endpoints);
     const auto result = std::make_shared<BakBackupBatch>();
-    const auto selectedTarget = std::make_shared<QString>(options.server);
     m_stop = std::make_shared<std::atomic_bool>(false);
     const auto stop = m_stop;
     invalidateAnalysis();
     m_log->clear();
     setBusy(true);
-    m_worker = QThread::create([this, candidates, source, staging, options, result, selectedTarget, stop]() mutable {
+    m_worker = QThread::create([this, candidates, source, staging, options, result, stop]() mutable {
         try {
             const auto cancel = [stop]() { return stop->load(); };
             const auto progress = [this](const QString& text) { emit operationLog(text); };
-            *result = BakBackupRestorer::read(candidates, source, staging, cancel, progress);
+            *result = m_mode == Mode::Qiyou3E ? BakBackupRestorer::readQiyou(candidates, source, staging, cancel, progress)
+                : isSuda() ? BakBackupRestorer::readSuda(candidates, source, staging, cancel, progress)
+                : BakBackupRestorer::read(candidates, source, staging, cancel, progress);
             if (cancel() || result->entries.isEmpty()) return;
+            if (isSuda()) {
+                *result = BakBackupRestorer::matchSudaTarget(*result, candidates, staging, cancel, progress);
+                return;
+            }
             if (options.server.isEmpty()) {
                 for (const auto& candidate : candidates) {
-                    if (candidate.server == result->readerServer) { options = candidate; *selectedTarget = candidate.server; break; }
+                    if (candidate.server == result->readerServer) { options = candidate; break; }
                 }
             }
             if (!options.server.isEmpty()) *result = BakBackupRestorer::validateTarget(*result, options, staging, cancel, progress);
-        } catch (...) { result->error = QStringLiteral("读取备份发生异常，请检查目录、文件及 SQL Server 连接。"); }
+        } catch (...) {
+            result->error = QStringLiteral("读取备份发生异常，请检查目录、文件及 SQL Server 连接。");
+            for (auto& entry : result->entries) { entry.analysis.success = false; entry.analysis.error = result->error; }
+        }
     });
     m_worker->setParent(this);
-    connect(m_worker, &QThread::finished, this, [this, result, selectedTarget, stop]() {
+    connect(m_worker, &QThread::finished, this, [this, result, stop]() {
         m_worker = nullptr;
         m_batch = *result;
-        if (m_target->currentData().toString().isEmpty() && !selectedTarget->isEmpty()) {
-            const int index = m_target->findData(*selectedTarget);
-            if (index >= 0) { const QSignalBlocker blocker(m_target); m_target->setCurrentIndex(index); }
+        if (!stop->load() && !m_batch.targetEndpoint.isEmpty() && m_target->currentData().toString() != m_batch.targetEndpoint) {
+            const int index = m_target->findData(m_batch.targetEndpoint);
+            if (index >= 0) {
+                m_target->setCurrentIndex(index); // The page is busy, so this does not trigger a second validation.
+                m_dataDirectory->setText({});
+                m_logDirectory->setText({});
+            } else {
+                m_batch.error = QStringLiteral("匹配实例已不在列表中，请重新扫描并读取。");
+                m_batch.targetInfo = {};
+                for (auto& entry : m_batch.entries) { entry.analysis.success = false; entry.analysis.error = m_batch.error; }
+            }
         }
         m_auth->setText(SqlTargetSelector::isRemote(m_target) ? QStringLiteral("本机配置的 SQL Server 账号") : QStringLiteral("Windows 身份验证"));
         if (stop->load()) {
+            m_batch.targetInfo = {};
             m_batch.error = QStringLiteral("已取消读取；已取得的信息保留，请重新读取后恢复。");
             for (auto& entry : m_batch.entries) entry.analysis.success = false;
         }
@@ -510,7 +603,6 @@ void BakRestoreWidget::restoreSelected()
     const QString validation = BakBackupRestorer::validateSelections(m_batch, selected);
     if (!validation.isEmpty()) { m_log->appendPlainText(validation); return; }
     const QString data = m_dataDirectory->text().trimmed(), logs = m_logDirectory->text().trimmed();
-    if (data.isEmpty() || logs.isEmpty()) { m_log->appendPlainText(QStringLiteral("请填写服务器上的数据和日志目录。")); return; }
     const auto options = connectionOptions();
     const auto batch = m_batch;
     const auto result = std::make_shared<T3RestoreResult>();
@@ -520,23 +612,30 @@ void BakRestoreWidget::restoreSelected()
     m_worker = QThread::create([this, options, batch, selected, data, logs, result, stop]() {
         try {
             *result = BakBackupRestorer::restore(options, batch, selected, data, logs,
-                [stop]() { return stop->load(); }, [this](const QString& text) { emit operationLog(text); });
+                [stop]() { return stop->load(); }, [this](const QString& text) { emit operationLog(text); }, isSuda(), m_mode == Mode::Suda5000);
         } catch (...) { result->error = QStringLiteral("恢复发生异常，请检查目标数据库状态；已恢复的数据库予以保留。"); }
     });
     m_worker->setParent(this);
     connect(m_worker, &QThread::finished, this, [this, selected, result]() {
         m_worker = nullptr;
         int success = 0;
+        QStringList details;
         for (int index = 0; index < result->items.size(); ++index) {
             const auto& item = result->items.at(index);
             if (item.success) ++success;
+            const QString message = m_mode == Mode::Qiyou3E && item.success
+                ? (item.databaseRestored ? QStringLiteral("%1 已恢复，已在 CF3E_Admin 中登记并核对。")
+                                         : QStringLiteral("%1 沿用已有业务库，CF3E_Admin 登记已核对。")).arg(item.database)
+                : item.sudaRegistration.value("message").toString();
+            if (!message.isEmpty()) details.append(message);
+            else if (!item.error.isEmpty()) details.append(item.error);
             m_log->appendPlainText(QStringLiteral("%1：%2").arg(item.database,
-                item.success ? QStringLiteral("恢复成功") : item.error));
+                !message.isEmpty() ? message : item.success ? QStringLiteral("恢复成功") : item.error));
             if (index < selected.size()) {
                 const int row = selected.at(index).entryIndex;
                 if (row >= 0 && row < m_batch.entries.size()) {
                     m_batch.entries[row].analysis.success = false;
-                    m_batch.entries[row].analysis.error = item.success ? QStringLiteral("已恢复，同名数据库不能再次覆盖")
+                    m_batch.entries[row].analysis.error = !message.isEmpty() ? message : item.success ? QStringLiteral("已恢复，同名数据库不能再次覆盖")
                         : (item.databaseRestored ? QStringLiteral("数据库已恢复并保留，请检查：") : QStringLiteral("恢复失败："))
                             + (item.error.isEmpty() ? QStringLiteral("请检查服务器状态后重新校验目标。") : item.error);
                 }
@@ -549,6 +648,18 @@ void BakRestoreWidget::restoreSelected()
         renderEntries(true);
         setBusy(false);
         m_progress->setValue(ok ? 1 : 0);
+        if (m_mode != Mode::Bak) {
+            if (!result->error.isEmpty() && !details.contains(result->error)) details.append(result->error);
+            if (result->stopped) details.append(QStringLiteral("已停止后续恢复。"));
+            if (details.isEmpty()) details.append(QStringLiteral("未取得版本识别结果，请检查恢复日志。"));
+            m_summary->setText(details.join('\n'));
+            auto* notice = new QMessageBox(ok ? QMessageBox::Information : QMessageBox::Warning,
+                m_mode == Mode::Qiyou3E ? QStringLiteral("企友 3E 恢复与控制库登记") :
+                m_mode == Mode::Suda5000 ? QStringLiteral("速达 5000 恢复结果") : QStringLiteral("速达 3000 恢复结果"), m_summary->text(), QMessageBox::Ok, this);
+            notice->setTextFormat(Qt::PlainText);
+            notice->setAttribute(Qt::WA_DeleteOnClose);
+            notice->open();
+        }
         emit operationFinished(ok);
     });
     connect(m_worker, &QThread::finished, m_worker, &QObject::deleteLater);

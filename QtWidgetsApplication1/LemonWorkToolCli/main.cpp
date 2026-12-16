@@ -303,7 +303,7 @@ CliResult route(const CliArguments &args)
         return CliResult::failure("help", "COMMAND_HELP_NOT_FOUND",
                                   QStringLiteral("没有该命令的专项帮助，请使用 help 查看命令列表。"), ExitArgumentError);
     }
-    if (first == "wecom" || first == "access" || first == "packages" || first == "bak")
+    if (first == "wecom" || first == "access" || first == "packages" || first == "bak" || first == "diagnostics")
         return runToolCommand(args);
     if (first == "version")
         return CliResult::success("version", versionData());

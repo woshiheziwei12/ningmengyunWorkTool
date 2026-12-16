@@ -1,4 +1,5 @@
 #include "Common/BakBackupRestorer.h"
+#include "Common/LixinBackupConverter.h"
 #include "Common/BakLocalCommands.h"
 #include "Common/LemonWorkToolPaths.h"
 #include "Common/LocalToolEndpoint.h"
@@ -20,8 +21,10 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QScrollArea>
 #include <QSet>
 #include <QSignalBlocker>
@@ -328,8 +331,103 @@ void runBakIntegration()
 }
 }
 
+void runSudaSdfTests();
 void runBakRestoreTests()
 {
+    runSudaSdfTests();
+    {
+        QTemporaryDir temp;
+        checkBak(temp.isValid(), "LBK temp");
+        const auto file = temp.filePath("bad.LBK");
+        for (const auto& bytes : {QByteArray("not LBK"), QByteArray::fromHex("7a6c7801ffffffff"),
+                 QByteArray::fromHex("7a6c78010c000000") + "ZTGL.SET|1\r\nx"}) {
+            writeFixture(file, bytes);
+            const auto result = LixinBackup::convert(file, temp.path());
+            checkBak(!result.error.isEmpty() && !QFileInfo::exists(temp.filePath("bad_MDB")), "invalid LBK never published");
+        }
+    }
+    // Opt-in UI regression. The caller supplies a fresh test prefix and owns its SQL cleanup.
+    const QString sudaSample = qEnvironmentVariable("SUDA_GUI_TEST_SAMPLE");
+    if (!sudaSample.isEmpty()) {
+        const QString instance = qEnvironmentVariable("SUDA_GUI_TEST_INSTANCE");
+        const bool readOnly = qEnvironmentVariableIntValue("SUDA_GUI_TEST_READ_ONLY") == 1;
+        const QString prefix = qEnvironmentVariable("SUDA_GUI_TEST_PREFIX");
+        const QString expected = qEnvironmentVariable("SUDA_GUI_TEST_EDITION");
+        checkBak(T3BackupRestorer::isLocalServer(instance) && (readOnly ||
+            (QRegularExpression("^SudaGuiTest[0-9a-f]{32}$").match(prefix).hasMatch() && (expected == "standard" || expected == "pro" || expected == "5000"))),
+            "explicit isolated Suda GUI test settings");
+        BakRestoreWidget page(nullptr, expected == "5000" ? BakRestoreWidget::Mode::Suda5000 : BakRestoreWidget::Mode::Suda3000);
+        const QString initial = readOnly ? QStringLiteral(".") : instance;
+        for (int i = page.m_target->count() - 1; i >= 0; --i) {
+            const QString endpoint = page.m_target->itemData(i).toString();
+            if (endpoint != initial && endpoint != instance) page.m_target->removeItem(i);
+        }
+        page.m_target->setCurrentIndex(page.m_target->findData(initial));
+        checkBak(page.m_target->currentData().toString() == initial, "initial local SQL instance discovered");
+        page.m_staging->setText(qEnvironmentVariable("SUDA_GUI_TEST_STAGING"));
+        page.m_source->setText(sudaSample);
+        auto waitFor = [&](const std::function<void()>& start) {
+            QEventLoop loop;
+            bool ok = false;
+            const auto c = QObject::connect(&page, &BakRestoreWidget::operationFinished, &loop,
+                [&](bool success) { ok = success; loop.quit(); });
+            QTimer::singleShot(120000, &loop, &QEventLoop::quit);
+            start();
+            loop.exec();
+            QObject::disconnect(c);
+            return ok;
+        };
+        const bool read = waitFor([&]() { page.m_readButton->click(); });
+        checkBak(read, qPrintable(page.m_summary->text()));
+        checkBak(page.m_target->currentData().toString() == instance && page.m_batch.targetEndpoint == instance,
+            "Suda selects the compatible test instance");
+        const auto checkPaths = [&]() {
+            checkBak(!page.m_batch.targetInfo.dataDirectory.isEmpty() && !page.m_batch.targetInfo.logDirectory.isEmpty()
+                && page.m_dataDirectory->text() == page.m_batch.targetInfo.dataDirectory
+                && page.m_logDirectory->text() == page.m_batch.targetInfo.logDirectory, "paths belong to the selected target");
+        };
+        checkPaths();
+        const int row = page.m_table->rowCount() - 1;
+        checkBak(row >= 0 && page.eligible(row), "last Suda backup set is restorable");
+        const auto defaults = page.selections();
+        checkBak(defaults.size() == 1 && defaults.first().entryIndex == row, "Suda sample defaults to its latest snapshot");
+        qInfo().noquote() << "Suda default selection:" << tableText(page.m_table, row, BakRestoreWidget::File)
+            << tableText(page.m_table, row, BakRestoreWidget::BackupDate);
+        if (readOnly) {
+            checkBak(page.m_restoreButton->isEnabled(), "compatible Suda backup enables restore");
+            qInfo().noquote() << "MATCHED" << initial << "->" << instance << page.m_batch.targetInfo.version
+                << page.m_dataDirectory->text() << page.m_logDirectory->text();
+            const QString customData = QStringLiteral("D:/custom-suda-data");
+            page.m_dataDirectory->setText(customData);
+            page.m_dataDirectory->setModified(true);
+            page.m_logDirectory->clear();
+            checkBak(page.m_restoreButton->isEnabled() && waitFor([&]() { page.m_testButton->click(); })
+                && page.m_dataDirectory->text() == customData && page.m_logDirectory->text() == page.m_batch.targetInfo.logDirectory,
+                "revalidating the same instance preserves an override and fills the other directory");
+            const bool valid = waitFor([&]() { page.m_target->setCurrentIndex(page.m_target->findData(initial)); });
+            checkBak(!valid && !page.m_restoreButton->isEnabled() && page.m_batch.targetEndpoint == initial
+                && page.m_target->currentData().toString() == initial, "manual selection stays on the incompatible instance");
+            checkPaths();
+            page.m_target->removeItem(page.m_target->findData(instance));
+            checkBak(!waitFor([&]() { page.m_readButton->click(); }) && !page.m_restoreButton->isEnabled()
+                && page.m_summary->text().contains(QStringLiteral("未找到可直接恢复")), "no compatible target retains the list and blocks restore");
+            checkPaths();
+            qInfo() << "PASS: Suda read-only matching, manual target, default directories and unavailable target";
+            return;
+        }
+        page.m_table->item(row, BakRestoreWidget::TargetDatabase)->setText(prefix + "_Account");
+        const bool restored = waitFor([&]() { page.m_restoreButton->click(); });
+        auto* dialog = page.findChild<QMessageBox*>();
+        if (!restored || !dialog || !dialog->isVisible())
+            std::fprintf(stderr, "Suda restore result: %s\n", page.m_summary->text().toUtf8().constData());
+        checkBak(restored && dialog && dialog->isVisible(), "Suda registration and visible completion dialog");
+        const QString control = prefix + (expected == "standard" ? "_CWACCSET" : "_SDAccset");
+        checkBak(dialog->text().contains(control) && dialog->text().contains(expected == "standard"
+            ? QStringLiteral("标准版") : expected == "5000" ? QStringLiteral("速达 5000") : QStringLiteral("专业版")) && dialog->text().contains(QStringLiteral("已登记并回读")),
+            "Suda completion dialog identifies edition and verified control database");
+        qInfo().noquote() << "PASS: Suda GUI restore and final notice" << expected << control;
+        return;
+    }
     checkBak(BakBackupRestorer::isSupportedHeader("TAPE"), "accepts native TAPE backups");
     checkBak(BakBackupRestorer::isSupportedHeader("MSSQLBAK"), "accepts native MSSQLBAK backups");
     checkBak(!BakBackupRestorer::isSupportedHeader("MSSQL"), "rejects an incomplete native signature");
@@ -435,11 +533,12 @@ void runBakRestoreTests()
         checkBak(tableText(table,0,3).contains("13.0.1601") && tableText(table,0,3).contains("SQL Server 2016")
             && tableText(table,0,4) == "852" && tableText(table,0,5) == "100", "table shows exact engine build, database internal version and compatibility separately");
         checkBak(tableText(table,3,9).contains("sample read error"), "failed-file reason remains visible beside successful files");
-        checkBak(!restore->isEnabled(), "reading a directory never starts or preselects restore");
-        for (int row=0; row<table->rowCount(); ++row)
-            checkBak(table->item(row,0)->checkState() == Qt::Unchecked, "initial selection is empty");
+        checkBak(widget.selections().size() == 3 && !restore->isEnabled(),
+            "multiple files default to all eligible rows even when target names conflict");
         checkBak(!(table->item(3,0)->flags() & Qt::ItemIsEnabled)
             && !(table->item(4,0)->flags() & Qt::ItemIsEnabled), "failed and non-full backups cannot be selected");
+        selectAll->click();
+        checkBak(widget.selections().isEmpty(), "all preselected rows can be cleared");
         selectAll->click();
         checkBak(table->item(0,0)->checkState() == Qt::Checked && table->item(1,0)->checkState() == Qt::Checked
             && table->item(2,0)->checkState() == Qt::Checked && table->item(3,0)->checkState() == Qt::Unchecked
@@ -474,6 +573,25 @@ void runBakRestoreTests()
         checkBak(target->isEnabled() && scan->isEnabled(), "background completion unlocks target controls");
         for (auto* label : widget.findChildren<QLabel*>())
             checkBak(!label->text().contains("T+") && !label->text().contains(QString::fromUtf8(u8"畅捷通")), "generic page has no software-specific branding");
+
+        auto latest = entry(first, "Business_A", 2);
+        auto earlier = entry(first, "business_a", 3);
+        earlier.analysis.sets[0].backupDate = "2026-07-23 17:11:00";
+        auto unusable = entry(first, "Business_A", 4);
+        unusable.analysis.sets[0].backupDate = "2026-07-25 17:11:00";
+        unusable.damaged = true;
+        widget.m_batch.entries = {entry(first, "Business_A"), latest, earlier, unusable, entry(first, "Business_B", 5)};
+        widget.renderEntries(false);
+        const auto selected = widget.selections();
+        checkBak(selected.size() == 2 && selected[0].entryIndex == 1 && selected[1].entryIndex == 4,
+            "one file selects the latest eligible finish time per database and breaks ties by backup position");
+        table->item(1,0)->setCheckState(Qt::Unchecked);
+        table->item(2,0)->setCheckState(Qt::Checked);
+        widget.renderEntries(true);
+        checkBak(table->item(1,0)->checkState() == Qt::Unchecked && table->item(2,0)->checkState() == Qt::Checked,
+            "a manually selected older snapshot survives target revalidation");
+        selectAll->click();
+        checkBak(widget.selections().size() == 4, "manual select-all also includes older eligible snapshots");
         qInfo() << "PASS: BAK discovery, per-file errors, backup positions, version protection, target selection and busy state";
     }
 
@@ -509,6 +627,8 @@ void runBakRestoreTests()
             timeout.stop();
             checkBak(success && !timedOut, "real directory header reading finishes successfully");
             QSet<QString> observedFiles;
+            QSet<QString> eligibleDatabases;
+            int eligibleCount = 0;
             const QString expectedVersion=qEnvironmentVariable("BAK_RESTORE_EXPECT_VERSION");
             const int expectedInternal=qEnvironmentVariableIntValue("BAK_RESTORE_EXPECT_INTERNAL");
             const int expectedCompatibility=qEnvironmentVariableIntValue("BAK_RESTORE_EXPECT_COMPATIBILITY");
@@ -516,6 +636,10 @@ void runBakRestoreTests()
                 observedFiles.insert(QFileInfo(row.sourcePath).absoluteFilePath());
                 checkBak(row.readError.isEmpty() && row.analysis.sets.size()==1, "each real BAK has readable header metadata");
                 const auto& backup=row.analysis.sets.first();
+                if (row.analysis.success && BakBackupRestorer::isRestorable(row)) {
+                    ++eligibleCount;
+                    eligibleDatabases.insert(backup.databaseName.toCaseFolded());
+                }
                 if (!expectedVersion.isEmpty()) checkBak(BakBackupRestorer::sourceVersionText(row).contains(expectedVersion), "real BAK engine version matches expected header");
                 if (expectedInternal) checkBak(backup.databaseVersion==expectedInternal, "real BAK internal version matches expected header");
                 if (expectedCompatibility) checkBak(row.compatibilityLevel==expectedCompatibility, "real BAK compatibility level matches expected header");
@@ -526,7 +650,8 @@ void runBakRestoreTests()
                     << "compatibility=" << row.compatibilityLevel;
             }
             checkBak(observedFiles.size()==sampleFiles.size(), "real directory displays all BAK files");
-            checkBak(!widget.findChild<QPushButton*>("bakRestore")->isEnabled(), "real analysis does not select or execute restore");
+            checkBak(widget.selections().size() == (sampleFiles.size() == 1 ? eligibleDatabases.size() : eligibleCount),
+                "real analysis preselects eligible backups according to the number of files");
             QScrollArea preview;
             preview.setAttribute(Qt::WA_DontShowOnScreen); preview.setWidgetResizable(true); preview.setWidget(&widget);
             preview.resize(1600,1000); preview.show(); QApplication::processEvents();

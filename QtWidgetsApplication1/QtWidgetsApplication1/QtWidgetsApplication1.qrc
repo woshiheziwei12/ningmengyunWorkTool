@@ -1,4 +1,5 @@
 <RCC>
     <qresource prefix="QtWidgetsApplication1">
+        <file alias="Suda3000Registration.sql">Common/Suda3000Registration.sql</file>
     </qresource>
 </RCC>

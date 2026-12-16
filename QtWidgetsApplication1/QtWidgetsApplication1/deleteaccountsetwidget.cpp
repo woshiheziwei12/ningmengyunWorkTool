@@ -1,4 +1,5 @@
-﻿#include "deleteaccountsetwidget.h"
+﻿#include "WorkspaceArt.h"
+#include "deleteaccountsetwidget.h"
 #include "httprequesthelper.h"
 #include "lemoncofighelper.h"
 #include "Common/globaldata.h"
@@ -530,9 +531,9 @@ void DeleteAccountSetWidget::deleteNextAccountSet()
             const DeleteResult &res = m_deleteResults[i];
             m_pResultTable->setItem(i, 0, new QTableWidgetItem(res.asName));
 
-            QTableWidgetItem *statusItem = new QTableWidgetItem(
+            QTableWidgetItem *statusItem = new WorkspaceArt::StatusItem(
                 res.success ? QStringLiteral("\u6210\u529f") : QStringLiteral("\u5931\u8d25"));
-            statusItem->setForeground(res.success ? QColor(110, 224, 177) : QColor(255, 139, 162));
+            statusItem->setData(WorkspaceArt::StatusItem::ToneRole, res.success ? WorkspaceArt::StatusItem::Success : WorkspaceArt::StatusItem::Error);
             m_pResultTable->setItem(i, 1, statusItem);
 
             m_pResultTable->setItem(i, 2, new QTableWidgetItem(res.message));

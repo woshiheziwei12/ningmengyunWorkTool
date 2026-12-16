@@ -37,6 +37,7 @@ inline bool hasTarget(const QComboBox* combo)
 inline void populate(QComboBox* combo, const QStringList& locals = LocalSqlInstances::discover())
 {
     const bool initial = combo->count() == 0;
+    const bool localOnly = combo->property("localOnly").toBool();
     const QString previous = combo->currentData().toString();
     int selected = -1;
     {
@@ -49,11 +50,13 @@ inline void populate(QComboBox* combo, const QStringList& locals = LocalSqlInsta
             combo->addItem(LocalSqlInstances::label(server), server);
             if (server.compare(previous, Qt::CaseInsensitive) == 0) selected = combo->count() - 1;
         }
-        combo->addItem(QString::fromUtf8(u8"211 数据库（192.168.1.211）"), remoteServer());
-        if (previous == remoteServer()) selected = combo->count() - 1;
+        if (!localOnly) {
+            combo->addItem(QString::fromUtf8(u8"211 数据库（192.168.1.211）"), remoteServer());
+            if (previous == remoteServer()) selected = combo->count() - 1;
+        }
         if (initial && !accepted.isEmpty()) selected = 0;
         if (selected < 0) {
-            combo->insertItem(0, accepted.isEmpty()
+            combo->insertItem(0, localOnly ? QStringLiteral("请选择本地实例或重新扫描") : accepted.isEmpty()
                 ? QString::fromUtf8(u8"未发现本地实例，请重新扫描或选择 211")
                 : QString::fromUtf8(u8"请选择本地实例或 211"), QVariant());
             selected = 0;
@@ -101,7 +104,8 @@ protected:
 private:
     void updateStatus()
     {
-        m_status->setText(QString::fromUtf8(u8"已发现 %1 个本地 SQL Server 实例；仅支持本地实例和 211。扫描不连接数据库。")
+        m_status->setText((m_combo->property("localOnly").toBool() ? QStringLiteral("已发现 %1 个本地 SQL Server 实例。")
+            : QString::fromUtf8(u8"已发现 %1 个本地 SQL Server 实例；仅支持本地实例和 211。扫描不连接数据库。"))
             .arg(m_combo->property("localInstanceCount").toInt()));
     }
     QComboBox* m_combo;

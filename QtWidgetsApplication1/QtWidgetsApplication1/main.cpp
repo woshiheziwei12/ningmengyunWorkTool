@@ -1,4 +1,5 @@
 ﻿#include "QtWidgetsApplication1.h"
+#include "AppVersion.h"
 #include "startupwindow.h"
 #include "pwdloginwidget.h"
 #include "lemoncofighelper.h"
@@ -33,6 +34,7 @@ int main(int argc, char *argv[])
     QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QCoreApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
     QApplication app(argc, argv);
+    app.setApplicationVersion(QStringLiteral(LEMON_VERSION_STRING));
     ComboBoxWheelFilter comboBoxWheelFilter;
     app.installEventFilter(&comboBoxWheelFilter);
     AppLogger::initialize();

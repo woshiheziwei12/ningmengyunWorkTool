@@ -1,6 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
+    <ClCompile Include="WorkspaceArt.cpp" />
+    <ClInclude Include="WorkspaceArt.h" />
+    <ClInclude Include="DailyReading.h" />
+    <ClCompile Include="Common\counterpartyconversion.cpp" />
+    <ClInclude Include="Common\counterpartyconversion.h" />
+    <ClCompile Include="counterpartyconversionwidget.cpp" />
+    <QtMoc Include="counterpartyconversionwidget.h" />
     <ClCompile Include="Common\BrowserLoginBridge.cpp" />
     <ClInclude Include="Common\BrowserLoginBridge.h" />
     <QtMoc Include="wecomdocumentwidget.h" />
@@ -8,6 +15,12 @@
     <QtMoc Include="Common\WecomDocumentReader.h" />
     <QtMoc Include="Common\WecomLocalServer.h" />
     <ClCompile Include="Common\WecomLocalServer.cpp" />
+    <ClCompile Include="Common\DiagnosticDownloads.cpp" />
+    <ClCompile Include="Common\CloudBackupRestore.cpp" />
+    <QtMoc Include="Common\CloudBackupRestore.h" />
+    <ClInclude Include="Common\DiagnosticDownloads.h" />
+    <ClCompile Include="DiagnosticDownloadWidget.cpp" />
+    <ClInclude Include="DiagnosticDownloadWidget.h" />
     <ClCompile Include="Common\LocalToolEndpoint.cpp" />
     <ClInclude Include="Common\LocalToolEndpoint.h" />
     <ClCompile Include="Common\LocalToolServer.cpp" />
@@ -184,6 +197,11 @@
     <ClCompile Include="Common\importpackagehistory.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <QtMoc Include="LixinRestoreWidget.h" />
+    <ClCompile Include="LixinRestoreWidget.cpp" />
+    <ClInclude Include="Common\LixinBackupConverter.h" />
+    <ClInclude Include="Common\QiyouBackupArchive.h" />
+    <ClCompile Include="Common\LixinBackupConverter.cpp" />
     <ClCompile Include="Common\access2003converter.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -217,7 +235,11 @@
     <ClInclude Include="Common\access2003converter.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ResourceCompile Include="$pro_name$.rc">
+    <ClInclude Include="AppVersion.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ResourceCompile Include="AppVersion.rc">
+      <Filter>Resource Files</Filter>
     </ResourceCompile>
     <None Include="$pro_name$.ico">
       <Filter>Resource Files</Filter>
@@ -262,6 +284,10 @@
     <ClCompile Include="Common\InspurBackupRestorer.cpp"><Filter>Source Files</Filter></ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <QtMoc Include="JinsuiRestoreWidget.h" />
+    <ClCompile Include="JinsuiRestoreWidget.cpp" />
+    <ClInclude Include="Common\JinsuiBackupRestorer.h" />
+    <ClCompile Include="Common\JinsuiBackupRestorer.cpp" />
     <QtMoc Include="XinZhongDaRestoreWidget.h" />
     <ClCompile Include="XinZhongDaRestoreWidget.cpp" />
     <ClInclude Include="Common\XinZhongDaBackupRestorer.h" />

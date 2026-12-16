@@ -19,7 +19,11 @@
         <file>Resource/Images/unchecked.png</file>
         <file>Resource/qss/mystyle.css</file>
         <file>Resource/qss/workspace.css</file>
-        <file>Resource/Images/workspace-chevron.svg</file>
+        <file>Resource/Images/jade.png</file>
+        <file>Resource/Images/orbit.png</file>
+        <file>Resource/Images/rose.png</file>
+        <file>Resource/Images/chevron-ice.xpm</file>
+        <file>Resource/Images/chevron-plum.xpm</file>
         <file>Resource/http/Dev/Account.json</file>
         <file>Resource/http/Pro/Account.json</file>
         <file>Resource/http/Dev2/Account.json</file>

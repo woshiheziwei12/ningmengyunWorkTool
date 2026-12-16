@@ -38,8 +38,8 @@ T3RestoreWidget::T3RestoreWidget(QWidget* parent):QWidget(parent)
 {
     setObjectName(QStringLiteral("t3RestorePage"));setAcceptDrops(true);
     auto* layout=new QVBoxLayout(this);layout->setContentsMargins(24,20,24,20);layout->setSpacing(12);
-    auto* title=new QLabel(QString::fromUtf8(u8"恢复T3备份包到数据库"),this);title->setObjectName("labelPageTitle");layout->addWidget(title);
-    auto* intro=new QLabel(QString::fromUtf8(u8"选择或拖入 T3 备份。读取时识别版本并选择兼容实例，勾选年度后直接恢复，不进行中转。"),this);
+    auto* title=new QLabel(QString::fromUtf8(u8"恢复用友 T3/T6 备份包到数据库"),this);title->setObjectName("labelPageTitle");layout->addWidget(title);
+    auto* intro=new QLabel(QString::fromUtf8(u8"选择或拖入 T3/T6 整账套或单年度备份。读取时识别版本并选择兼容实例，勾选年度后直接恢复，不进行中转。"),this);
     intro->setWordWrap(true);layout->addWidget(intro);
     auto* sharedRow=new QHBoxLayout();m_sharedInput=new QLabel(this);m_sharedInput->setObjectName("t3SharedInput");m_sharedInput->setWordWrap(true);
     m_inputButton=new QPushButton(QString::fromUtf8(u8"选择备份包目录"),this);sharedRow->addWidget(m_sharedInput,1);sharedRow->addWidget(m_inputButton);layout->addLayout(sharedRow);
@@ -73,7 +73,7 @@ T3RestoreWidget::T3RestoreWidget(QWidget* parent):QWidget(parent)
     auto* paths=new QFormLayout();paths->setRowWrapPolicy(QFormLayout::WrapLongRows);
     m_dataDirectory=t3Edit(this,"t3DataDirectory",QString::fromUtf8(u8"读取备份后自动填入服务器默认数据目录"));m_logDirectory=t3Edit(this,"t3LogDirectory",QString::fromUtf8(u8"服务器上的目录，不是本机上传路径"));
     paths->addRow(QString::fromUtf8(u8"服务器数据目录"),m_dataDirectory);paths->addRow(QString::fromUtf8(u8"服务器日志目录"),m_logDirectory);layout->addLayout(paths);
-    auto* note=new QLabel(QString::fromUtf8(u8"恢复后自动读取库内账套信息，创建或复用 UFSystem 控制库，仅用于数据采集。目标库名须为 UFDATA_三位账套号_年度；重名时修改账套号，保留年度。同名数据库拒绝覆盖，不需要安装 T3。"),this);note->setWordWrap(true);layout->addWidget(note);
+    auto* note=new QLabel(QString::fromUtf8(u8"账套登记到 UFSystem 供采集使用。单年度备份缺少账套名称时，用原账套号和年度命名（如 008_2026），缺少行业性质时留空。目标库名须为 UFDATA_三位账套号_年度，重名时可修改账套号。"),this);note->setWordWrap(true);layout->addWidget(note);
     m_progress=new QProgressBar(this);m_progress->setRange(0,1);m_progress->setValue(0);layout->addWidget(m_progress);
     m_log=new QPlainTextEdit(this);m_log->setObjectName("t3RestoreLog");m_log->setReadOnly(true);m_log->setAcceptDrops(false);m_log->viewport()->setAcceptDrops(false);m_log->setMinimumHeight(160);layout->addWidget(m_log);
     auto* actions=new QHBoxLayout();m_backButton=new QPushButton(QString::fromUtf8(u8"返回"),this);m_stopButton=new QPushButton(QString::fromUtf8(u8"取消读取"),this);
@@ -90,7 +90,7 @@ T3RestoreWidget::T3RestoreWidget(QWidget* parent):QWidget(parent)
         if(!path.isEmpty()){RestorePreferences::setBackupDirectory(path);refreshSharedInput();}
     });
     connect(m_sourceButton,&QPushButton::clicked,this,[this](){
-        const QString path=QFileDialog::getOpenFileName(this,QString::fromUtf8(u8"选择 T3 备份"),RestorePreferences::backupDirectory(),QString::fromUtf8(u8"T3 备份 (UFDATA.BA_ *.ba_ *.BA_ *.bak *.BAK *.Lst *.lst);;所有文件 (*)"));
+        const QString path=QFileDialog::getOpenFileName(this,QString::fromUtf8(u8"选择 T3/T6 备份"),RestorePreferences::backupDirectory(),QString::fromUtf8(u8"T3/T6 备份 (UFDATA.BA_ *.ba_ *.BA_ *.bak *.BAK *.Lst *.lst);;所有文件 (*)"));
         if(!path.isEmpty()){m_source->setText(QDir::toNativeSeparators(path));RestorePreferences::setBackupDirectory(QFileInfo(path).absolutePath());refreshSharedInput();}
     });
     connect(m_stageButton,&QPushButton::clicked,this,[this](){

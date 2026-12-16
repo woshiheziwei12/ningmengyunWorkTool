@@ -2,6 +2,7 @@
 #include <QString>
 #include <QStringList>
 #include <QMap>
+#include <QJsonObject>
 #include <QVector>
 #include <functional>
 #include <memory>
@@ -66,6 +67,8 @@ struct T3RestoreItem
     bool databaseRestored = false;
     bool success = false;
     QString error;
+    // Populated only after a Suda 3000 business database is restored.
+    QJsonObject sudaRegistration;
 };
 struct T3RestoreResult
 {

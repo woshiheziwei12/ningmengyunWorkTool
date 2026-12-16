@@ -105,12 +105,14 @@ void BakLocalCommands::inspect(const QJsonObject &request, LocalToolServer::Repl
 {
     const QString input = request.value("input").toString();
     const QString staging = request.contains("stagingDirectory")
-        ? request.value("stagingDirectory").toString() : RestorePreferences::stagingDirectory();
+        ? request.value("stagingDirectory").toString() : request.value("platform") == "qiyou3e"
+            ? QString() : RestorePreferences::stagingDirectory();
     if (!QDir::isAbsolutePath(input) || (request.contains("stagingDirectory") && !QDir::isAbsolutePath(staging))) {
         reply(LocalToolServer::error("invalid_request", QStringLiteral("备份和暂存目录应使用绝对路径。")));
         return;
     }
-    const QString platform = request.value("platform").toString("bak");
+    const QString requestedPlatform = request.value("platform").toString("bak");
+    const QString platform = requestedPlatform == "t6" ? QStringLiteral("t3") : requestedPlatform;
     const bool generic = platform == "bak";
     const QString requestedInstance = request.value("instance").toString();
     if ((!generic && !PlatformBackupRestore::supports(platform))
@@ -249,7 +251,12 @@ void BakLocalCommands::restore(const QJsonObject &request, LocalToolServer::Repl
                 *result = platformRestore(set - 1, database);
                 if (result->error.isEmpty() && !result->stopped && !result->items.isEmpty()
                     && std::all_of(result->items.cbegin(), result->items.cend(), [](const auto &item) { return item.success; })) {
-                    *accounts = PlatformBackupRestore::verify(platform, connection, database, &result->error);
+                    const auto registration = result->items.first().sudaRegistration;
+                    if (registration.isEmpty())
+                        *accounts = PlatformBackupRestore::verify(platform, connection, database, &result->error);
+                    else if (registration.value("registered").toBool())
+                        accounts->append(QJsonObject{{"id",registration.value("controlDatabase").toString() + ',' + registration.value("accountKey").toString()},
+                            {"name",registration.value("company")}});
                 }
                 return;
             }
@@ -266,11 +273,13 @@ void BakLocalCommands::restore(const QJsonObject &request, LocalToolServer::Repl
             result->error = QStringLiteral("恢复 BAK 时发生异常，请在指定实例核对目标库状态。");
         }
     });
-    connect(worker, &QThread::finished, this, [this, result, accounts, generic]() {
+    connect(worker, &QThread::finished, this, [this, result, accounts, generic, platform]() {
         QJsonArray items;
         for (const auto &item : result->items) {
-            items.append(QJsonObject{{"database", item.database}, {"databaseRestored", item.databaseRestored},
-                {"success", item.success}, {"error", item.error}});
+            QJsonObject row{{"database", item.database}, {"databaseRestored", item.databaseRestored},
+                {"success", item.success}, {"error", item.error}};
+            if (!item.sudaRegistration.isEmpty()) row["sudaRegistration"] = item.sudaRegistration;
+            items.append(row);
         }
         const bool success = result->error.isEmpty() && !result->stopped
             && !result->items.isEmpty()
@@ -282,7 +291,7 @@ void BakLocalCommands::restore(const QJsonObject &request, LocalToolServer::Repl
         job["error"] = result->error;
         job["items"] = items;
         if (!generic) {
-            job["accountPickerVerified"] = !accounts->isEmpty() && success;
+            job[platform == "jinsui" ? "dataRestoreVerified" : "accountPickerVerified"] = !accounts->isEmpty() && success;
             job["accounts"] = *accounts;
         }
         setBusy(false);

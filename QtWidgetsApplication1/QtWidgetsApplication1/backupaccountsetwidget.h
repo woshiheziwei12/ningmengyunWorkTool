@@ -12,6 +12,7 @@ class QLabel;
 class QPushButton;
 class QLineEdit;
 class QNetworkReply;
+class QNetworkAccessManager;
 class QProgressBar;
 
 struct BackupAccountSetInfo
@@ -29,9 +30,14 @@ class BackupAccountSetWidget : public QWidget
     Q_OBJECT
 
 public:
-    explicit BackupAccountSetWidget(GlobalData *globalData, QWidget *parent = nullptr);
+    explicit BackupAccountSetWidget(GlobalData *globalData, QWidget *parent = nullptr, bool restore = false,
+                                    QNetworkAccessManager *network = nullptr);
 
     void loadAccountSetList();
+
+protected:
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
 
 signals:
     void backToMain();
@@ -47,6 +53,10 @@ private:
     void setupLoadingPage();
     void setupListPage();
     void setupResultPage();
+    void startCloudRestore();
+    void runCloudRestore(const BackupAccountSetInfo &account);
+    QString droppedBackup(const QDropEvent *event) const;
+    void setBackupFile(const QString &path);
 
     void showLoading();
     void showList();
@@ -77,6 +87,11 @@ private:
     void persistSavePath();
 
     GlobalData *m_pGlobalData;
+    const bool m_restore;
+    QNetworkAccessManager *const m_network;
+    QLabel *m_restoreStatus = nullptr;
+    QString m_backupDirectory;
+    unsigned m_listGeneration = 0;
     QStackedWidget *m_pStackedWidget;
 
     // 加载页

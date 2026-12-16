@@ -1,0 +1,4 @@
+interface:
+  display_name: "导账问题定位"
+  short_description: "按问题编号收集企微资料和遥测排查包，对照本地源码给出初步结论"
+  default_prompt: "用 $diagnose-import-issue 定位我接下来提供的导账问题编号，先只分析原因。"
