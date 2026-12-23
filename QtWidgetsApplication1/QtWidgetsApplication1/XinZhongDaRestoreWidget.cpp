@@ -32,7 +32,7 @@ XinZhongDaRestoreWidget::XinZhongDaRestoreWidget(QWidget* parent)
     layout->addWidget(title);
     auto* intro = new QLabel(
         QString::fromUtf8(
-            u8"选择或拖入账套备份目录，支持年度目录及其下的月度备份。也可选择 ZWDATA.VAL；压缩包请先解压。"),
+            u8"选择或拖入解压后的账套目录，或选择 ZWDATA.VAL。支持按年度选取备份，支持 15 列科目、48 列凭证的单位与部门双辅助。"),
         this);
     intro->setWordWrap(true);
     layout->addWidget(intro);
@@ -227,7 +227,11 @@ void XinZhongDaRestoreWidget::readBackup()
                                    .arg(a.approvedVoucherRows)
                                    .arg(a.lastVoucherDate.left(10)),
                     i);
-                combo->setItemData(combo->count() - 1, a.directory, Qt::ToolTipRole);
+                const QString detail = a.subjectColumns == 15
+                    ? QString::fromUtf8(u8"%1\n15 列科目、48 列凭证，部门余额 %2 行，保留往来单位和部门编码。")
+                          .arg(a.directory).arg(a.departmentBalanceRows)
+                    : a.directory;
+                combo->setItemData(combo->count() - 1, detail, Qt::ToolTipRole);
             }
         }
         setBusy(false);

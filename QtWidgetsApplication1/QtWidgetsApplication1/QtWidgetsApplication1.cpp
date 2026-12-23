@@ -10,6 +10,7 @@
 #include "jsonquerywidget.h"
 #include "wecomdocumentwidget.h"
 #include "DiagnosticDownloadWidget.h"
+#include "Common/DiagnosticDownloads.h"
 #include "subjectcodeconflictwidget.h"
 #include "subjectcodeseparatorwidget.h"
 #include "importpackageuploadwidget.h"
@@ -28,6 +29,7 @@
 #include "Common/LemonWorkToolPaths.h"
 #include "Common/LocalToolEndpoint.h"
 #include "Common/LocalToolServer.h"
+#include "Common/CloudCommands.h"
 #include "Common/CaptureBridge.h"
 #include "Common/BakLocalCommands.h"
 #include <QFile>
@@ -102,6 +104,14 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     ui.menuBar->hide();
     ui.mainToolBar->hide();
     ui.statusBar->hide();
+    m_cancelSwitch = new QPushButton(QStringLiteral("取消切换"), ui.statusBar);
+    m_cancelSwitch->setObjectName("cancelEnvironmentSwitch");
+    ui.statusBar->addPermanentWidget(m_cancelSwitch);
+    m_cancelSwitch->hide();
+    connect(m_cancelSwitch, &QPushButton::clicked, this, &QtWidgetsApplication1::cancelEnvironmentSwitch);
+    connect(ui.statusBar, &QStatusBar::messageChanged, this, [this](const QString &message) {
+        ui.statusBar->setVisible(!message.isEmpty());
+    });
 
     const bool production = lemoncofighelper::CurrentHttpEnvironment() == "Pro";
     m_environmentName = production ? QStringLiteral("正式环境") : QStringLiteral("测试环境");
@@ -128,13 +138,13 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     resize(preferredWindowSize);
 
     // 主框架：固定导航侧栏 + 页面内容区。
-    QWidget *centralWidget = new QWidget(this);
-    centralWidget->setObjectName("mainShell");
-    QHBoxLayout *mainLayout = new QHBoxLayout(centralWidget);
+    QWidget *shell = new QWidget(this);
+    shell->setObjectName("mainShell");
+    QHBoxLayout *mainLayout = new QHBoxLayout(shell);
     mainLayout->setContentsMargins(0, 0, 0, 0);
     mainLayout->setSpacing(0);
 
-    m_pSideBarWidget = new QWidget(centralWidget);
+    m_pSideBarWidget = new QWidget(shell);
     QWidget *sideBarWidget = m_pSideBarWidget;
     sideBarWidget->setObjectName("sideBar");
     sideBarWidget->setFixedWidth(212);
@@ -250,7 +260,7 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
 
     mainLayout->addWidget(sideBarWidget);
 
-    QWidget *contentWidget = new QWidget(centralWidget);
+    QWidget *contentWidget = new QWidget(shell);
     contentWidget->setObjectName("contentShell");
     QVBoxLayout *contentLayout = new QVBoxLayout(contentWidget);
     contentLayout->setContentsMargins(0, 0, 0, 0);
@@ -324,7 +334,7 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
 
     mainLayout->addWidget(contentWidget, 1);
 
-    setCentralWidget(centralWidget);
+    setCentralWidget(shell);
     WorkspaceArt::installThemeMenu(this, themeButton, production);
 
     // 功能选择页 (index 0)
@@ -346,20 +356,20 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     showFunctionSelect();
     m_wecomLocalServer = new WecomLocalServer([this](const QDate &date, const QString &documentId, const QUrl &url,
                                                   WecomLocalServer::Reply reply) {
-        if (!isEnabled() || QApplication::activeModalWidget()) {
+        if (!centralWidget()->isEnabled() || QApplication::activeModalWidget()) {
             reply(WecomLocalServer::error("busy", QStringLiteral("工具正在切换环境或等待对话框操作，请稍后重试。"))); return;
         }
         ensureWecomDocument();
         m_pWecomDocumentWidget->readForAssistant(date, documentId, url, std::move(reply));
     }, [this]() {
-        if (!isEnabled() || QApplication::activeModalWidget())
+        if (!centralWidget()->isEnabled() || QApplication::activeModalWidget())
             return WecomLocalServer::error("busy", QStringLiteral("工具正在切换环境或等待对话框操作，请稍后重试。"));
         ensureWecomDocument();
         return m_pWecomDocumentWidget->assistantDocuments();
     }, this);
     m_wecomLocalServer->start();
     m_packageLocalServer = new LocalToolServer([this](const QJsonObject &request, LocalToolServer::Reply reply) {
-        if (!isEnabled() || QApplication::activeModalWidget()) {
+        if (!centralWidget()->isEnabled() || QApplication::activeModalWidget()) {
             reply(LocalToolServer::error("busy", QStringLiteral("工作助手正在切换环境或等待对话框操作。")));
             return;
         }
@@ -371,31 +381,49 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     if (!packageEndpoint.isEmpty() && QStandardPaths::isTestModeEnabled())
         packageEndpoint += ".test." + QString::number(QCoreApplication::applicationPid());
     const QString dataDirectory = LemonWorkToolPaths::userDataDirectory();
+    auto *cloud = new CloudCommands(m_pGlobalData, [this](const QJsonObject &request, LocalToolServer::Reply reply) {
+        ensureImportPackageUpload();
+        m_pImportPackageUploadWidget->handleLocalRequest(request, std::move(reply));
+    }, this);
+    auto *cloudServer = new LocalToolServer([this, cloud](const QJsonObject &request, LocalToolServer::Reply reply) {
+        if (!centralWidget()->isEnabled() || QApplication::activeModalWidget())
+            return reply(LocalToolServer::error("busy", QStringLiteral("工作台暂时不可用。")));
+        cloud->handle(request, std::move(reply));
+    }, 1800000, LocalToolServer::error("read_timeout", QStringLiteral("云端操作超时，请先核对执行结果。")), this);
+    QString cloudEndpoint = LocalToolEndpoint::name("Cloud");
+    if (!cloudEndpoint.isEmpty() && QStandardPaths::isTestModeEnabled())
+        cloudEndpoint += ".test." + QString::number(QCoreApplication::applicationPid());
+    if (!dataDirectory.isEmpty() && !cloudServer->start(cloudEndpoint, QDir(dataDirectory).filePath("DesktopBridge")))
+        AppLogger::warning(cloudServer->errorText());
     m_captureBridge = new CaptureBridge(this);
     auto *captureServer = new LocalToolServer([this](const QJsonObject &req, LocalToolServer::Reply reply, quint32 peerPid) {
-        reply(m_captureBridge->dispatch(req, peerPid));
-    }, 5000, LocalToolServer::error("timeout", QStringLiteral("抓包工作台响应超时。")), this);
+        m_captureBridge->handle(req, reply, peerPid);
+    }, 65000, LocalToolServer::error("timeout", QStringLiteral("抓包工作台响应超时。")), this);
     QString captureEndpoint = LocalToolEndpoint::name("Capture");
     if (!captureEndpoint.isEmpty() && QStandardPaths::isTestModeEnabled())
         captureEndpoint += ".test." + QString::number(QCoreApplication::applicationPid());
     if (!dataDirectory.isEmpty() && !captureServer->start(captureEndpoint, QDir(dataDirectory).filePath("DesktopBridge")))
         AppLogger::warning(captureServer->errorText());
     m_diagnostics = new DiagnosticDownloadWidget(this);
+    m_diagnostics->createDocumentPeer = [this] {
+        ensureWecomDocument();
+        return m_pWecomDocumentWidget->createDocumentPeer();
+    };
     addToolPage(m_diagnostics);
     auto *diagnosticServer = new LocalToolServer([this](const QJsonObject &request, LocalToolServer::Reply reply) {
-        if (!isEnabled() || QApplication::activeModalWidget()) {
+        if (!centralWidget()->isEnabled() || QApplication::activeModalWidget()) {
             reply(LocalToolServer::error("busy", QStringLiteral("工作台暂时不可用。")));
             return;
         }
         m_diagnostics->dispatch(request, std::move(reply));
-    }, 1800000, LocalToolServer::error("read_timeout", QStringLiteral("下载超时，请在工作台核对进度。")), this);
+    }, DiagnosticDownloads::RequestTimeoutMs, LocalToolServer::error("read_timeout", QStringLiteral("下载超时，请在工作台核对进度。")), this);
     QString diagnosticEndpoint = LocalToolEndpoint::name("Diagnostics");
     if (!diagnosticEndpoint.isEmpty() && QStandardPaths::isTestModeEnabled())
         diagnosticEndpoint += ".test." + QString::number(QCoreApplication::applicationPid());
     if (!dataDirectory.isEmpty() && !diagnosticServer->start(diagnosticEndpoint, QDir(dataDirectory).filePath("DesktopBridge")))
         AppLogger::warning(diagnosticServer->errorText());
     auto *editorServer = new LocalToolServer([this](const QJsonObject &request, LocalToolServer::Reply reply) {
-        if (!isEnabled() || QApplication::activeModalWidget()) {
+        if (!centralWidget()->isEnabled() || QApplication::activeModalWidget()) {
             reply(LocalToolServer::error("busy", QStringLiteral("工作台暂时不可用。"))); return;
         }
         ensureWecomDocument();
@@ -411,9 +439,17 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
         AppLogger::warning(m_packageLocalServer->errorText());
     }
     auto *bakCommands = new BakLocalCommands(this);
+    bakCommands->busyChanged = [this](bool busy) {
+        setProperty("localDatabaseCommandBusy", busy);
+        if (m_pDatabaseCleanupWidget) m_pDatabaseCleanupWidget->setEnabled(!busy);
+        if (m_pBackupRestoreWidget) m_pBackupRestoreWidget->setEnabled(!busy);
+    };
     m_bakLocalServer = new LocalToolServer([this, bakCommands](const QJsonObject &request, LocalToolServer::Reply reply) {
-        if (request.value("action") != QJsonValue("status") && (!isEnabled() || QApplication::activeModalWidget())) {
-            reply(LocalToolServer::error("busy", QStringLiteral("工作助手正在切换环境或等待对话框操作。")));
+        if (request.value("action") != QJsonValue("status") && request.value("action") != QJsonValue("cleanup_status")
+            && (!centralWidget()->isEnabled() || QApplication::activeModalWidget()
+                || (m_pBackupRestoreWidget && m_pBackupRestoreWidget->isBusy())
+                || (m_pDatabaseCleanupWidget && m_pDatabaseCleanupWidget->property("sessionBusysetBusy").toBool()))) {
+            reply(LocalToolServer::error("busy", QStringLiteral("工作台正忙或已有数据库操作正在进行。")));
             return;
         }
         bakCommands->dispatch(request, std::move(reply));
@@ -959,6 +995,10 @@ void QtWidgetsApplication1::showAccess2003Converter()
 
 void QtWidgetsApplication1::showDatabaseCleanup()
 {
+    if (property("localDatabaseCommandBusy").toBool()) {
+        ui.statusBar->showMessage(QStringLiteral("本地数据库命令执行中，请稍后再试。"), 5000);
+        return;
+    }
     updatePageHeader(QString::fromUtf8(u8"选择删除数据库"),
                      QString::fromUtf8(u8"勾选要删除的用户数据库，支持全选，保留系统数据库"));
     if (!m_pDatabaseCleanupWidget) {
@@ -972,6 +1012,10 @@ void QtWidgetsApplication1::showDatabaseCleanup()
 
 void QtWidgetsApplication1::showBackupRestore(int softwareId)
 {
+    if (property("localDatabaseCommandBusy").toBool()) {
+        ui.statusBar->showMessage(QStringLiteral("本地数据库命令执行中，请稍后再试。"), 5000);
+        return;
+    }
     updatePageHeader(QStringLiteral("恢复备份包"),
         QStringLiteral("选择备份类型，恢复到数据库或将利信 LBK 转为 MDB 文件"));
     if (!m_pBackupRestoreWidget) {
@@ -1166,7 +1210,7 @@ QJsonObject QtWidgetsApplication1::readLocalAuthCookie(const QJsonObject &reques
     }
     if (!request.value("reveal").isBool())
         return LocalToolServer::error("invalid_request", QStringLiteral("reveal 必须为布尔值。"));
-    if (!isEnabled())
+    if (!centralWidget()->isEnabled())
         return LocalToolServer::error("busy", QStringLiteral("工作助手正在切换环境，请稍后重试。"));
 
     const QString active = lemoncofighelper::CurrentHttpEnvironment();
@@ -1225,11 +1269,12 @@ void QtWidgetsApplication1::setupTray()
     }
     setWindowIcon(icon);
     m_trayIcon = new QSystemTrayIcon(icon, this);
-    m_trayIcon->setToolTip(QStringLiteral("柠檬云工作助手 · ") + m_environmentName);
+    m_sessionToolTip = QStringLiteral("柠檬云工作助手 · ") + m_environmentName;
+    m_trayIcon->setToolTip(m_sessionToolTip);
     auto *menu = new QMenu(this);
     menu->addAction(QStringLiteral("打开主窗口"), this, &QtWidgetsApplication1::restoreFromTray);
-    menu->addAction(QStringLiteral("立即刷新授权"), this, &QtWidgetsApplication1::refreshSessionRequested);
-    menu->addAction(production ? QStringLiteral("切换到测试环境") : QStringLiteral("切换到正式环境"),
+    m_trayRefresh = menu->addAction(QStringLiteral("立即刷新授权"), this, &QtWidgetsApplication1::refreshSessionRequested);
+    m_traySwitch = menu->addAction(production ? QStringLiteral("切换到测试环境") : QStringLiteral("切换到正式环境"),
         this, &QtWidgetsApplication1::requestEnvironmentSwitch);
     menu->addSeparator();
     menu->addAction(QStringLiteral("退出工具"), this, &QtWidgetsApplication1::requestExit);
@@ -1250,8 +1295,10 @@ void QtWidgetsApplication1::closeEvent(QCloseEvent *event)
     event->ignore();
     m_wasMaximized = isMaximized();
     hide();
-    if (!m_trayHintShown) {
-        m_trayHintShown = true;
+    // Switching environments recreates this window. Explain the tray only once per run.
+    static bool trayHintShown = false;
+    if (!trayHintShown) {
+        trayHintShown = true;
         m_trayIcon->showMessage(QStringLiteral("已在后台运行 · ") + m_environmentName,
             QStringLiteral("点击托盘图标恢复窗口；右键菜单可切换环境或退出。授权将继续自动刷新。"));
     }
@@ -1260,6 +1307,14 @@ void QtWidgetsApplication1::closeEvent(QCloseEvent *event)
 void QtWidgetsApplication1::restoreFromTray()
 {
     if (m_wasMaximized) showMaximized(); else showNormal();
+#ifdef Q_OS_WIN
+    // Qt skips showing an already "visible" widget if only its HWND was hidden.
+    if (!testAttribute(Qt::WA_DontShowOnScreen) && windowHandle()) {
+        const auto hwnd = reinterpret_cast<HWND>(windowHandle()->winId());
+        if (hwnd && !::IsWindowVisible(hwnd))
+            ::ShowWindow(hwnd, isMaximized() ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+    }
+#endif
     raise();
     activateWindow();
 }
@@ -1277,14 +1332,34 @@ bool QtWidgetsApplication1::hasActiveTasks() const
 
 void QtWidgetsApplication1::requestEnvironmentSwitch()
 {
-    if (!isEnabled() || QApplication::activeModalWidget()) return;
+    if (canSwitchEnvironment()) emit switchEnvironmentRequested();
+}
+
+bool QtWidgetsApplication1::canSwitchEnvironment()
+{
+    if (!centralWidget()->isEnabled() || QApplication::activeModalWidget()) return false;
     if (hasActiveTasks()) {
-        restoreFromTray();
-        QMessageBox::information(this, QStringLiteral("任务进行中"),
-            QStringLiteral("请先完成或停止当前任务，再切换环境。"));
-        return;
+        if (!isVisible() || isMinimized()) restoreFromTray();
+        ui.statusBar->showMessage(QStringLiteral("当前有任务或网络请求正在进行，请等它完成或停止任务后再切换环境。"), 5000);
+        return false;
     }
-    emit switchEnvironmentRequested();
+    return true;
+}
+
+void QtWidgetsApplication1::setEnvironmentSwitching(bool switching)
+{
+    centralWidget()->setEnabled(!switching);
+    m_trayRefresh->setEnabled(!switching);
+    m_traySwitch->setEnabled(!switching);
+    m_cancelSwitch->setVisible(switching);
+    if (switching) {
+        const auto message = QStringLiteral("正在%1…").arg(m_traySwitch->text());
+        ui.statusBar->showMessage(message);
+        m_trayIcon->setToolTip(message);
+    } else {
+        ui.statusBar->clearMessage();
+        m_trayIcon->setToolTip(m_sessionToolTip);
+    }
 }
 
 void QtWidgetsApplication1::requestExit()
@@ -1316,5 +1391,6 @@ void QtWidgetsApplication1::updateSessionStatus(const QString &message, bool war
     if (warning && !m_sessionWarning)
         m_trayIcon->showMessage(QStringLiteral("登录授权 · ") + m_environmentName, message, QSystemTrayIcon::Warning);
     m_sessionWarning = warning;
-    m_trayIcon->setToolTip(QStringLiteral("柠檬云工作助手 · ") + m_environmentName + "\n" + message);
+    m_sessionToolTip = QStringLiteral("柠檬云工作助手 · ") + m_environmentName + "\n" + message;
+    m_trayIcon->setToolTip(m_sessionToolTip);
 }

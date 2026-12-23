@@ -81,6 +81,22 @@ namespace LemonCapture
                 }
             }
         }
+        static void TestStopLayout(MainWindow window)
+        {
+            var flags=BindingFlags.Instance|BindingFlags.NonPublic;
+            var stop=(Button)typeof(MainWindow).GetField("stop",flags).GetValue(window);
+            var header=stop.Parent;
+            var original=window.Size;
+            int margin=header.ClientSize.Width-stop.Right;
+            foreach(int width in new[]{original.Width,window.MinimumSize.Width,original.Width+360}) {
+                window.Width=width;
+                Check(stop.Visible && header.ClientRectangle.Contains(stop.Bounds) &&
+                      margin>0 && header.ClientSize.Width-stop.Right==margin &&
+                      header.Controls.OfType<Label>().All(label=>label.Right<stop.Left),
+                      "stop button inside header, clear of labels at width "+window.Width);
+            }
+            window.Size=original;
+        }
         static void TestDesktop()
         {
             Check(DesktopLink.Connect(Array.Empty<string>())==null,"standalone window ignores assisted requests");
@@ -139,6 +155,7 @@ namespace LemonCapture
                 WaitUntil(()=>(DateTime)Field("nextOffer")!=DateTime.MinValue);
                 WaitUntil(()=>!(bool)Field("checkingOffer"));
                 Check(ui.Visible && Field("request")==null,"desktop restores tray without starting a capture");
+                TestStopLayout(ui);
                 for(int i=0;i<4;i++) {
                     if(i==1) ui.Close();
                     typeof(MainWindow).GetField("nextOffer",flags).SetValue(ui,DateTime.MinValue);
@@ -148,7 +165,9 @@ namespace LemonCapture
                     if(i<2) {
                         Check(ui.Visible && starts.Count==i+1 && starts[i]==current.Id &&
                             ((Label)Field("title")).Text.Contains(current.Id.ToString()) &&
-                            ((Button)Field("stop")).Enabled,"automatic start with visible target and stop control "+(i+1));
+                            ((Button)Field("stop")).Enabled && ((Button)Field("stop")).Text=="取消启动" &&
+                            !((Button)Field("import")).Enabled && !((Button)Field("pick")).Enabled,
+                            "automatic start with visible target and stop control "+(i+1));
                         var pending=Field("request");
                         ui.Close();
                         Check(!ui.Visible && tray.Visible && menu.Items[1].Enabled && Field("request")==pending &&
@@ -169,6 +188,59 @@ namespace LemonCapture
                 ui.Close();
                 menu.Items[3].PerformClick();
                 Check(ui.IsDisposed && !tray.Visible,"explicit exit removes tray icon");
+            }
+        }
+        static void TestCapacity()
+        {
+            var parser=new JavaScriptSerializer {MaxJsonLength=CaptureLimits.RecordJson};
+            // Worst-case escaping must survive both live parsing and history serialization.
+            string body=new string('\u0001',CaptureLimits.Body);
+            var record=new Record {Url="https://example.test/large",RequestBody=body,ResponseBody=body};
+            Check(CaptureText.Body(body)==body,"4 MiB body boundary retained");
+            Check(parser.Deserialize<Record[]>(CaptureHistory.Serialize(new[]{record}))[0].ResponseBody==body,
+                "two maximum escaped bodies survive JSON export");
+            var folder=Path.Combine(Path.GetTempPath(),"LemonCapture-capacity-"+Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try {
+                using(var archive=new AssistedArchive(folder,Guid.NewGuid().ToString("N"))) {
+                    archive.Add(record);
+                    Check(parser.Deserialize<Record[]>(File.ReadAllText(archive.Commit()))[0].RequestBody==body,
+                        "large escaped record survives AI history");
+                }
+                string path=Path.Combine(folder,"large.har");
+                string entry=parser.Serialize(new {request=new {url=record.Url,method="POST",
+                    headers=new[]{new {name="Cookie",value=new string('h',65536)}},
+                    postData=new {text=new string('x',200000),mimeType="text/plain"}},
+                    response=new {status=200}});
+                using(var writer=new StreamWriter(path)) {
+                    writer.Write("{\"log\":{\"entries\":[");
+                    for(int i=0;i<130;i++) {if(i>0) writer.Write(',');writer.Write(entry);}
+                    writer.Write("]}}");
+                }
+                var imported=Har.Read(path);
+                Check(new FileInfo(path).Length>24*1024*1024 && imported.Count==130 &&
+                    imported[0].RequestBody.Length==200000 && imported[0].RequestHeaders.Contains(new string('h',65536)),
+                    "HAR above old file, body, header and character limits imports");
+                using(var stream=new FileStream(path,FileMode.Create)) stream.SetLength((long)CaptureLimits.HarBytes+1);
+                bool rejected=false;
+                try {Har.Read(path);} catch(InvalidDataException) {rejected=true;}
+                Check(rejected,"HAR above 256 MiB rejected before reading");
+            } finally {Directory.Delete(folder,true);}
+            using(var window=new MainWindow(_=>{})) {
+                var flags=BindingFlags.Instance|BindingFlags.NonPublic;
+                var add=typeof(MainWindow).GetMethod("Add",flags);
+                var rows=(List<Record>)typeof(MainWindow).GetField("rows",flags).GetValue(window);
+                for(int i=0;i<CaptureLimits.Records+1;i++) add.Invoke(window,new object[]{new Record {Url=i.ToString()}});
+                Check(rows.Count==CaptureLimits.Records && rows[0].Url=="1","30000 rows retained, oldest evicted at boundary");
+                var watch=Stopwatch.StartNew();
+                typeof(MainWindow).GetMethod("RefreshRows",flags).Invoke(window,null);
+                var visible=(Record[])typeof(MainWindow).GetMethod("FilteredRecords",flags).Invoke(window,null);
+                Check(visible.Length==CaptureLimits.Records && visible[0].Url=="1",
+                    "30000 rows available to filtered export in "+watch.ElapsedMilliseconds+" ms");
+                typeof(MainWindow).GetMethod("ClearRows",flags).Invoke(window,null);
+                int retained=CaptureLimits.RetainedCharacters/record.Size;
+                for(int i=0;i<retained+1;i++) add.Invoke(window,new object[]{record});
+                Check(rows.Count==retained && rows.Count>1,"80 million character retention boundary");
             }
         }
         [STAThread] public static int Main(string[] args)
@@ -195,24 +267,30 @@ namespace LemonCapture
                 Check(MainWindow.CaptureStatus(0,null).Contains("等待"),"idle proxy must report waiting for the first request");
                 Check(MainWindow.CaptureStatus(3,null).Contains("3"),"captured request count");
                 Check(MainWindow.CaptureStatus(0,"TLS 失败").Contains("TLS 失败"),"TLS warning visible before first request");
-                Check(SafeText.Url("https://user:pass@localhost:9901/a?x=7&%74oken=private#private")=="https://localhost:9901/a?x=7&%74oken="+SafeText.Hidden,"URL, userinfo and escaped keys");
-                Check(SafeText.Body("page=1&password=private","application/x-www-form-urlencoded")=="page=1&password="+SafeText.Hidden,"form masking");
-                Check(SafeText.Header("X-Request-Id","abc")=="abc" && SafeText.Header("Traceparent","xyz")=="xyz","diagnostic headers visible");
-                Check(SafeText.Header("Authorization","private")==SafeText.Hidden && SafeText.Header("Cookie","private")==SafeText.Hidden,"credential headers stay protected");
-                Check(!SafeText.Body(new string('x',140000),"text/plain").Contains("xxx"),"large payload skipped");
-                Check(SafeText.Body("{\"code\":500,\"message\":\"failure\"}","application/json").Contains("500"),"business error code retained");
+                foreach(var body in new[]{"page=1&password=private&%74oken=a%2Bb&flag",
+                    " {\"code\":123456,\"password\":\"private\",\"nested\":[{\"token\":\"private\"}],\"n\":1.2300} \r\n",
+                    "{\"password\":\"unfinished", "<token>private</token>", "plain private", " \r\n"})
+                    Check(CaptureText.Body(body)==body,"body text preserved verbatim");
+                Check(!CaptureText.Body(new string('x',CaptureLimits.Body+1)).Contains("xxx"),"large payload skipped");
                 var js=new JavaScriptSerializer();
                 var obj=new {
                     startedDateTime="2026-12-15T07:00:00.123", time=48,
-                    request=new {url="https://example.test/demo?token=private", method="POST",
-                        headers=new[]{new {name="Authorization",value="private"}},
+                    request=new {url="https://user:pass@example.test/demo?%74oken=private&flag#private", method="POST",
+                        headers=new[]{new {name="Authorization",value="private"},new {name="Cookie",value="session=private"},
+                            new {name="X-Custom",value="private"},new {name="X-Request-Id",value="test-42"}},
                         postData=new {text="{\"batch\":7,\"password\":\"private\"}",mimeType="application/json"}},
                     response=new {status=200,headers=new[]{new {name="Set-Cookie",value="private"}},
                         content=new {text="{\"result\":[{\"token\":\"private\",\"message\":\"已完成\"}]}",mimeType="application/json"}}
                 };
                 var live=Har.Parse(js.DeserializeObject(js.Serialize(obj)),42);
+                Check(live.Url==obj.request.url && live.RequestBody==obj.request.postData.text &&
+                    live.ResponseBody==obj.response.content.text,"live URL and body values unchanged");
+                foreach(var header in obj.request.headers)
+                    Check(live.RequestHeaders.Contains(header.name+": "+header.value),"request header value retained");
+                Check(live.ResponseHeaders.Contains("Set-Cookie: private"),"response cookie retained");
                 var folder=Path.Combine(Path.GetTempPath(),"LemonCapture-"+Guid.NewGuid().ToString("N"));
                 string id=Guid.NewGuid().ToString("N");
+                TestCapacity();
                 TestDesktop();
                 string manual=CaptureHistory.Save(folder,CaptureHistory.Serialize(new[]{live}));
                 string automated;
@@ -227,14 +305,16 @@ namespace LemonCapture
                             ((object[])js.DeserializeObject(System.Text.Encoding.UTF8.GetString(buf)+"]")).Length==1,
                             "live prefix is complete UTF-8 JSON");
                     }
-                    for(int i=1;i<3100;++i) archive.Add(live);
+                    for(int i=1;i<CaptureLimits.Records+1;++i) archive.Add(live);
                     Check(Directory.GetFiles(folder,"*.json").Length==1,"pending history not listed");
                     automated=archive.Commit();
                 }
                 var exported=File.ReadAllText(automated);
-                Check(new JavaScriptSerializer{MaxJsonLength=8000000}.DeserializeObject(exported) is object[] result && result.Length==3100,
+                Check(new JavaScriptSerializer{MaxJsonLength=CaptureLimits.ExportJson}.DeserializeObject(exported) is object[] result && result.Length==CaptureLimits.Records+1,
                     "AI archive survives UI retention limit");
-                Check(!exported.Contains("private") && !File.ReadAllText(manual).Contains("private"),"history redacted");
+                Check(js.Deserialize<Record[]>(File.ReadAllText(manual))[0].RequestBody==obj.request.postData.text &&
+                    new JavaScriptSerializer{MaxJsonLength=CaptureLimits.ExportJson}.Deserialize<Record[]>(exported)[CaptureLimits.Records].ResponseBody==obj.response.content.text,
+                    "manual and AI history preserve body values");
                 File.Delete(manual);File.Delete(automated);Directory.Delete(folder);
                 Check(live.Pid==42 && live.Matches("batch") && live.Matches("已完成") && live.Matches("POST"),"live HTTPS entry and body filter");
                 string path=Path.GetTempFileName();
@@ -242,7 +322,9 @@ namespace LemonCapture
                     File.WriteAllText(path,js.Serialize(new {log=new {entries=new[]{obj}}}));
                     var file=Har.Read(path);
                     Check(file.Count==1 && file[0].ResponseBody==live.ResponseBody,"HAR and live consistent");
-                    Check(!js.Serialize(new[]{live,file[0]}).Contains("private"),"redacted JSON export");
+                    Check(file[0].Url==obj.request.url && file[0].RequestHeaders==live.RequestHeaders &&
+                        file[0].ResponseHeaders==live.ResponseHeaders && file[0].RequestBody==obj.request.postData.text,
+                        "HAR URL, headers and body remain unredacted");
                 } finally { File.Delete(path); }
                 var selections=new List<int>();
                 using(var window=new MainWindow(selections.Add)) {

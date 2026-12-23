@@ -1,5 +1,6 @@
 ﻿#include "subjectbalanceimportwidget.h"
 #include "Common/globaldata.h"
+#include "lemoncofighelper.h"
 #include "Common/comboboxpopup.h"
 #include "Common/importerhostselector.h"
 #include "Common/subjectbalancefiles.h"
@@ -20,13 +21,6 @@ void appendPlain(QTextEdit *edit, const QString &text)
     if (!edit->document()->isEmpty()) cursor.insertText("\n");
     cursor.insertText(text);
     edit->setTextCursor(cursor);
-}
-
-QJsonArray readRecords(const QString &path)
-{
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) return {};
-    return QJsonDocument::fromJson(file.readAll()).array();
 }
 
 const QList<QPair<int, QString>> standards = {
@@ -224,7 +218,8 @@ SubjectBalanceImportWidget::SubjectBalanceImportWidget(GlobalData *globalData, Q
     connect(m_client, &SubjectBalanceImportClient::accepted, this, [this](const QString &id) {
         m_record["importId"] = id;
         m_record["status"] = 0;
-        m_record["submittedAt"] = QDateTime::currentDateTime().toString(Qt::ISODate);
+        m_record["submittedAt"] = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
+        m_record["environment"] = lemoncofighelper::CurrentHttpEnvironment();
         m_stop->setEnabled(true);
         m_result->setPlainText(QStringLiteral("任务编号：%1\n账套：%2\n提交域名：%3")
             .arg(id, m_record.value("accountName").toString(), m_record.value("host").toString()));
@@ -246,6 +241,7 @@ SubjectBalanceImportWidget::SubjectBalanceImportWidget(GlobalData *globalData, Q
         if (!warnings.isEmpty()) appendPlain(m_result, QStringLiteral("导入提醒：\n") + warnings);
         m_record["status"] = status;
         m_record["actualStartMonth"] = month;
+        m_record["appAsId"] = accountId;
         saveRecord();
     });
     for (auto *combo : {m_software, m_standard, m_tax, m_host, m_history}) {
@@ -493,17 +489,17 @@ void SubjectBalanceImportWidget::updateBusy(bool busy)
 QString SubjectBalanceImportWidget::historyPath() const
 {
     if (!m_historyFilePath.isEmpty()) return m_historyFilePath;
-    return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation))
-        .filePath("LemonCloud/LemonWorkTool/subject_balance_import_history.json");
+    return SubjectBalanceImport::historyPath();
 }
 
 void SubjectBalanceImportWidget::reloadHistory()
 {
     const auto current = session();
     m_history->clear();
-    if (!current.owner.isEmpty()) for (const auto &entry : readRecords(historyPath())) {
+    if (!current.owner.isEmpty()) for (const auto &entry : SubjectBalanceImport::readRecords(historyPath())) {
         const auto record = entry.toObject();
         if (record.value("owner").toString() != current.owner || record.value("serviceId").toInt() != current.serviceId) continue;
+        if (record.contains("environment") && record.value("environment") != lemoncofighelper::CurrentHttpEnvironment()) continue;
         const QString id = record.value("importId").toString();
         if (id.isEmpty()) continue;
         m_history->addItem(QStringLiteral("%1 | %2 | %3 | %4").arg(record.value("submittedAt").toString(),
@@ -516,25 +512,8 @@ void SubjectBalanceImportWidget::reloadHistory()
 
 void SubjectBalanceImportWidget::saveRecord()
 {
-    const QString path = historyPath();
-    QDir().mkpath(QFileInfo(path).absolutePath());
-    QLockFile lock(path + ".lock");
-    if (!lock.tryLock(100)) {
-        appendPlain(m_result, QStringLiteral("历史记录正在被使用，保存失败；请保留上方任务编号。")); return;
-    }
-    QJsonArray records;
-    records.append(m_record);
-    for (const auto &entry : readRecords(path)) {
-        const auto old = entry.toObject();
-        if (old.value("importId") == m_record.value("importId") && old.value("host") == m_record.value("host")
-            && old.value("owner") == m_record.value("owner")) continue;
-        if (records.size() >= 100) break;
-        records.append(entry);
-    }
-    QSaveFile file(path);
-    const auto bytes = QJsonDocument(records).toJson();
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
-        appendPlain(m_result, QStringLiteral("保存历史记录失败，请保留上方任务编号。"));
+    const auto error = SubjectBalanceImport::saveRecord(historyPath(), m_record);
+    if (!error.isEmpty()) appendPlain(m_result, error);
     reloadHistory();
 }
 

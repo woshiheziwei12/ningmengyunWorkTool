@@ -190,6 +190,43 @@ std::unique_ptr<Session> openLocalSession(const QString& endpoint)
 {
     return std::make_unique<SqlSession>(Target::Local, endpoint);
 }
+QVector<Catalog> scanLocal(const QStringList& endpoints, const OpenLocal& open, const Cancel& cancel)
+{
+    QVector<Catalog> catalogs;
+    QStringList seen;
+    for (const auto& endpoint : endpoints) {
+        if (cancel && cancel()) break;
+        if (!LocalSqlInstances::isLocalEndpoint(endpoint) || seen.contains(endpoint, Qt::CaseInsensitive)) continue;
+        seen.append(endpoint);
+        Catalog catalog;
+        try {
+            auto session = open(endpoint);
+            if (session) catalog = session->read();
+            if (catalog.target != Target::Local || catalog.localInstance != endpoint || catalog.server.isEmpty()) {
+                if (catalog.error.isEmpty()) catalog.error = QStringLiteral("无法核实本地实例身份。");
+            }
+        } catch (...) { catalog.error = QStringLiteral("读取清单时发生异常。"); }
+        if (!catalog.error.isEmpty()) catalog.databases.clear();
+        else {
+            auto &rows = catalog.databases;
+            rows.erase(std::remove_if(rows.begin(), rows.end(),
+                [](const Database &db) { return !isUserDatabase(db); }), rows.end());
+        }
+        catalog.localInstance = endpoint;
+        catalogs.append(catalog);
+    }
+    return catalogs;
+}
+
+bool sameCatalog(const Catalog& expected, const Catalog& current)
+{
+    return expected.target == Target::Local && current.target == Target::Local
+        && expected.localInstance == current.localInstance && expected.server == current.server
+        && expected.error.isEmpty() && current.error.isEmpty()
+        && expected.databases.size() == current.databases.size()
+        && std::equal(expected.databases.cbegin(), expected.databases.cend(), current.databases.cbegin(), sameDatabase);
+}
+
 Catalog inspect(Target target, const QString& localInstance) { SqlSession session(target, localInstance); return session.read(); }
 Result removeSelected(const Catalog& confirmed, const Cancel& cancel, const Progress& progress)
 {

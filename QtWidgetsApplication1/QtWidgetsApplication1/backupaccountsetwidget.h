@@ -53,6 +53,7 @@ private:
     void setupLoadingPage();
     void setupListPage();
     void setupResultPage();
+    int selectRestoreRow(int dropRow = -1);
     void startCloudRestore();
     void runCloudRestore(const BackupAccountSetInfo &account);
     QString droppedBackup(const QDropEvent *event) const;

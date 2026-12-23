@@ -1,5 +1,7 @@
 #include "WorkspaceArt.h"
 #include "Common/DatabaseCleaner.h"
+#include "Common/BakLocalCommands.h"
+#include <QJsonArray>
 #include "DatabaseCleanupWidget.h"
 #include <QApplication>
 #include <QComboBox>
@@ -162,6 +164,67 @@ void runDatabaseCleanerTests()
     result = removeSelected(lateAddition, confirmed);
     check(!lateAddition.dropped.contains("new_after_confirmation") && result.remaining.size() == 1,
         "database created while deleting remains unapproved and is reported");
+    // Exercise the workbench command handler without opening a real SQL connection.
+    BakLocalCommands commands;
+    bool replaced = false, offline = false;
+    QStringList dropped;
+    commands.m_discover = [] { return QStringList{".", ".\\TEST", ".\\test", "192.168.1.211"}; };
+    commands.m_open = [&](const QString &endpoint) {
+        check(endpoint == "." || endpoint == ".\\TEST", "remote or duplicate instance reached cleanup");
+        auto session = std::make_unique<FakeSession>();
+        session->catalog.localInstance = endpoint;
+        session->catalog.server = "machine" + endpoint.mid(1);
+        session->catalog.databases = {database(10,"books"),database(11,"snapshot",10)};
+        if (endpoint != "." && replaced) session->catalog.databases[0].created = "2026-09-17T09:31:00.123";
+        if (endpoint != "." && offline) session->catalog.error = "offline";
+        session->onDrop = [&,endpoint](const QString &name) { dropped << endpoint + "/" + name; };
+        return session;
+    };
+    const auto call = [&](QJsonObject request) {
+        request["protocolVersion"] = LocalToolEndpoint::ProtocolVersion;
+        QJsonObject response;
+        QEventLoop loop;
+        commands.dispatch(request,[&](const QJsonObject &value) { response = value; loop.quit(); });
+        if (response.isEmpty()) {
+            QTimer::singleShot(5000,&loop,&QEventLoop::quit);
+            loop.exec();
+        }
+        check(!response.isEmpty(),"database command reply");
+        return response.value(response.value("ok").toBool() ? "data" : "error").toObject();
+    };
+    const QJsonObject preview{{"action","cleanup_preview"}};
+    const auto apply = [&](const QJsonObject &plan) {
+        const auto job = call({{"action","cleanup_apply"},{"confirm",plan.value("confirm")}});
+        check(!job.value("jobId").toString().isEmpty(),"cleanup job accepted");
+        QEventLoop loop;
+        QTimer poll;
+        QObject::connect(&poll,&QTimer::timeout,&loop,[&]() { if (!commands.m_busy) loop.quit(); });
+        poll.start(10);
+        QTimer::singleShot(5000,&loop,&QEventLoop::quit);
+        if (commands.m_busy) loop.exec();
+        const auto result = call({{"action","cleanup_status"},{"jobId",job.value("jobId")}});
+        check(result.value("finished").toBool(),"cleanup job completed");
+        return result;
+    };
+    check(call({{"action","cleanup_apply"}}).value("code") == "invalid_confirmation","missing confirmation rejected");
+    check(call({{"action","cleanup_preview"},{"instance","192.168.1.211"}}).value("code") == "invalid_request","no remote override");
+    const auto plan = call(preview);
+    check(plan.value("count").toInt() == 4 && plan.value("instances").toArray().size() == 2
+        && !plan.value("confirm").toString().isEmpty() && dropped.isEmpty(),"read-only preview");
+    replaced = true;
+    check(apply(plan).value("status") == "failed" && dropped.isEmpty(),"change on second instance prevents all drops");
+    check(call({{"action","cleanup_apply"},{"confirm",plan.value("confirm")}}).value("code") == "invalid_confirmation","token is single-use");
+    const auto old = call(preview);
+    const auto next = call(preview);
+    check(call({{"action","cleanup_apply"},{"confirm",old.value("confirm")}}).value("code") == "invalid_confirmation","new preview replaces old token");
+    const auto completed = apply(next);
+    check(completed.value("status") == "succeeded" && completed.value("deleted").toInt() == 4
+        && dropped == QStringList{"./snapshot","./books",".\\TEST/snapshot",".\\TEST/books"},"all local instances verified");
+    offline = true;
+    const auto partialPlan = call(preview);
+    check(partialPlan.value("skipped").toInt() == 1 && partialPlan.value("count").toInt() == 2
+        && apply(partialPlan).value("status") == "partial","skipped instance never reported as cleared");
+    std::puts("PASS: database cleanup commands, preview binding, multi-instance preflight and verification");
     std::puts("PASS: database cleanup offline workflow, system protection, stale plans, snapshots, failures, cancellation and SQL escaping");
 }
 

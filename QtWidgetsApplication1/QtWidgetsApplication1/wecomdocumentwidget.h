@@ -22,6 +22,7 @@ public:
     // Reads the pinned document, a saved document, or a temporary URL.
     void readForAssistant(const QDate &fromDate, const QString &documentId, const QUrl &url, WecomLocalServer::Reply reply);
     void setAssistantStatus(const QString &message);
+    WecomBrowser *createDocumentPeer();
     void handleEditorRequest(const QJsonObject &request, WecomLocalServer::Reply reply);
 signals:
     void backToMain();

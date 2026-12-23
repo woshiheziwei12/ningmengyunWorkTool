@@ -81,6 +81,49 @@ QVector<T3BackupSet> readSets(QSqlDatabase& db, const QString& path, QString* er
         *error = QString::fromUtf8(u8"备份须包含一个完整的 UFTData 业务库备份集。");
     return sets;
 }
+// Some downloads retain HTTP chunk framing. Reassemble only plain hex-size
+// chunks, without extensions or trailers, inside the caller's temporary directory.
+QString prepareZip(const QString& source, const QString& directory, QString* error,
+    const TPlusBackupRestorer::Cancel& cancel)
+{
+    QFile input(source);
+    if (!input.open(QIODevice::ReadOnly)) { *error = input.errorString(); return {}; }
+    if (input.peek(2) == "PK") return source;
+
+    QFile output(QDir(directory).filePath("decoded.zip"));
+    if (!output.open(QIODevice::ReadWrite | QIODevice::NewOnly)) { *error = output.errorString(); return {}; }
+    const auto invalid = [error]() -> QString {
+        *error = QString::fromUtf8(u8"T+ ZIP 解包失败：分块长度、分隔符或结束标记无效。");
+        return {};
+    };
+    const QRegularExpression sizeLine(QStringLiteral("\\A([0-9a-fA-F]{1,16})\\r\\n\\z"));
+    const qint64 inputSize = input.size();
+    QByteArray buffer(1024 * 1024, Qt::Uninitialized);
+    for (;;) {
+        // Bound the line before parsing, and never allocate based on a declared size.
+        const auto match = sizeLine.match(QString::fromLatin1(input.readLine(19)));
+        if (!match.hasMatch()) return invalid();
+        bool ok = false;
+        qint64 remaining = match.captured(1).toLongLong(&ok, 16);
+        if (!ok || remaining > inputSize - input.pos()) return invalid();
+        if (!remaining) {
+            if (input.read(2) != "\r\n" || !input.atEnd()) return invalid();
+            break;
+        }
+        while (remaining > 0) {
+            if (cancelled(cancel)) { *error = QString::fromUtf8(u8"已取消解包。"); return {}; }
+            const auto count = input.read(buffer.data(), qMin<qint64>(remaining, buffer.size()));
+            if (count <= 0) return invalid();
+            if (output.write(buffer.constData(), count) != count) { *error = output.errorString(); return {}; }
+            remaining -= count;
+        }
+        if (input.read(2) != "\r\n") return invalid();
+    }
+    if (!output.flush() || !output.seek(0)) { *error = output.errorString(); return {}; }
+    if (output.read(4) != "PK\x03\x04") return invalid();
+    return output.fileName();
+}
+
 // Paths travel through the environment; no archive name or path is executable script text.
 // Extract only two identified entries into fixed names, never archive-provided paths.
 bool unpack(const QString& source, const QString& directory, QString* error,
@@ -119,9 +162,11 @@ try {
 } finally { $archive.Dispose() }
 )PS");
     if (cancelled(cancel)) { *error = QString::fromUtf8(u8"已取消解包。"); return false; }
+    const QString zip = prepareZip(source, directory, error, cancel);
+    if (zip.isEmpty()) return false;
     QProcess process;
     auto environment = QProcessEnvironment::systemEnvironment();
-    environment.insert("LEMON_TPLUS_SOURCE", source); environment.insert("LEMON_TPLUS_OUTPUT", directory);
+    environment.insert("LEMON_TPLUS_SOURCE", zip); environment.insert("LEMON_TPLUS_OUTPUT", directory);
     process.setProcessEnvironment(environment);
     process.start("powershell.exe", {"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script});
     if (!process.waitForStarted(10000)) { *error = process.errorString(); return false; }

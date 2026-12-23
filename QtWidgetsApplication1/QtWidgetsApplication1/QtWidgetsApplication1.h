@@ -53,11 +53,14 @@ public:
     explicit QtWidgetsApplication1(GlobalData *globalData, QWidget *parent = nullptr);
     ~QtWidgetsApplication1();
     bool hasActiveTasks() const;
+    bool canSwitchEnvironment();
+    void setEnvironmentSwitching(bool switching);
     void restoreFromTray();
     void updateSessionStatus(const QString &message, bool warning);
 
 signals:
     void switchEnvironmentRequested();
+    void cancelEnvironmentSwitch();
     void refreshSessionRequested();
 
 protected:
@@ -76,8 +79,11 @@ private:
     void requestEnvironmentSwitch();
     void requestExit();
     QSystemTrayIcon *m_trayIcon = nullptr;
+    QAction *m_trayRefresh = nullptr;
+    QAction *m_traySwitch = nullptr;
+    QPushButton *m_cancelSwitch = nullptr;
     bool m_wasMaximized = false;
-    bool m_trayHintShown = false;
+    QString m_sessionToolTip;
     bool m_sessionWarning = false;
     QString m_environmentName;
     void updatePageHeader(const QString &title, const QString &subtitle, bool isHome = false);

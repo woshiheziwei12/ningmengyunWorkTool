@@ -44,6 +44,9 @@ public:
     virtual Catalog read() = 0;
     virtual QString drop(const Database& database) = 0;
 };
+using OpenLocal = std::function<std::unique_ptr<Session>(const QString&)>;
+QVector<Catalog> scanLocal(const QStringList& endpoints, const OpenLocal& open, const Cancel& cancel = {});
+bool sameCatalog(const Catalog& expected, const Catalog& current);
 QString targetLabel(Target target, const QString& localInstance = QStringLiteral("."));
 bool isUserDatabase(const Database& database);
 QString dropSql(const Database& database);

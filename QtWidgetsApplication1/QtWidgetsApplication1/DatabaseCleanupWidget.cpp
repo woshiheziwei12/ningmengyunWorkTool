@@ -269,21 +269,7 @@ void DatabaseCleanupWidget::scanAllLocal()
     m_stop->setText(QStringLiteral("停止扫描"));
     m_status->setText(QStringLiteral("正在扫描所有本地 SQL Server 实例并读取清单……"));
     m_worker = QThread::create([discover = m_discoverLocal, open = m_openLocal, catalogs, stop]() {
-        QStringList seen;
-        for (const auto& endpoint : discover()) {
-            if (stop->load()) break;
-            if (!LocalSqlInstances::isLocalEndpoint(endpoint) || seen.contains(endpoint, Qt::CaseInsensitive)) continue;
-            seen.append(endpoint);
-            DatabaseCleaner::Catalog catalog;
-            try {
-                catalog = open(endpoint)->read();
-                if (catalog.target != DatabaseCleaner::Target::Local || catalog.localInstance != endpoint || catalog.server.isEmpty()) {
-                    if (catalog.error.isEmpty()) catalog.error = QStringLiteral("无法核实本地实例身份。");
-                }
-            } catch (const std::exception&) { catalog.error = QStringLiteral("读取清单时发生异常。"); }
-            catalog.localInstance = endpoint;
-            catalogs->append(catalog);
-        }
+        *catalogs = DatabaseCleaner::scanLocal(discover(), open, [stop]() { return stop->load(); });
     });
     connect(m_worker, &QThread::finished, this, [this, catalogs, stop]() {
         m_worker->deleteLater();

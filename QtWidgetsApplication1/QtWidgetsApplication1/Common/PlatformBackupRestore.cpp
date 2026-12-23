@@ -93,6 +93,14 @@ void readRegisteredBackup(PlatformBackupCatalog &catalog, const T3SqlConnection 
         }
         catalog.entries.append(item);
     }
+    if (catalog.platform == "t3" && PlatformBackupRestore::canGroupT3Years(analysis.sets)) {
+        catalog.restoreYears = [analysis, connection]() {
+            QVector<T3RestoreSelection> selections;
+            for (const auto &set : analysis.sets) selections.append({set, set.databaseName});
+            return Restorer::restore(connection, analysis, selections, analysis.server.dataDirectory,
+                analysis.server.logDirectory, {}, &AppLogger::operation);
+        };
+    }
     catalog.restore = [analysis, connection, groupU8](int row, const QString &database) {
         const auto &set = analysis.sets.at(row);
         QVector<T3RestoreSelection> selections{{set, database}};
@@ -157,6 +165,9 @@ void readXinZhongDa(PlatformBackupCatalog &catalog, const T3SqlConnection &conne
         const QString database = XinZhongDaBackupRestorer::targetDatabase(analysis.accountCode, analysis.year);
         catalog.entries.append(QJsonObject{{"set", catalog.entries.size() + 1}, {"database", database},
             {"recommendedDatabase", database}, {"accountName", analysis.accountName}, {"year", analysis.year},
+            {"subjectColumns", analysis.subjectColumns}, {"departmentBalanceRows", analysis.departmentBalanceRows},
+            {"voucherRows", analysis.voucherRows}, {"approvedVoucherRows", analysis.approvedVoucherRows},
+            {"lastVoucherDate", analysis.lastVoucherDate},
             {"input", analysis.directory}, {"restorable", analysis.success}, {"error", analysis.error}});
     }
     catalog.restore = [analyses, connection](int row, const QString &database) {
@@ -216,6 +227,18 @@ public:
         QSqlDatabase::removeDatabase(name);
     }
 };
+}
+
+bool PlatformBackupRestore::canGroupT3Years(const QVector<T3BackupSet> &sets)
+{
+    if (sets.size() < 2) return false;
+    QVector<T3RestoreSelection> selections;
+    const auto account = sets.first().databaseName.section('_', 1, 1);
+    for (const auto &set : sets) {
+        if (set.databaseName.section('_', 1, 1) != account) return false;
+        selections.append({set, set.databaseName});
+    }
+    return T3BackupRestorer::validateCollectionSelections(selections).isEmpty();
 }
 
 bool PlatformBackupRestore::supports(const QString &platform)

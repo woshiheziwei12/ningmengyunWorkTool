@@ -1,7 +1,7 @@
 #include "accountsetservice.h"
 
 #include "cliresult.h"
-#include "lemoncofighelper.h"
+#include "../QtWidgetsApplication1/lemoncofighelper.h"
 #include "networkutils.h"
 
 #include <QJsonArray>
@@ -174,21 +174,16 @@ ServiceResult AccountSetService::listAccountSets(const SessionInfo &session) con
             || plan.value("expired").toBool()
             || plan.value("closed").toBool())
             continue;
-        if (session.userId != 0 && plan.value("administrator").toInt() != session.userId)
+        if (plan.value("serviceId").toInt() <= 0 || plan.value("appAsId").toString().isEmpty())
+            continue;
+        if (session.userId != 0 && plan.value("administrator").toInt() != 0
+            && plan.value("administrator").toInt() != session.userId)
             fallbackPlans.append(plan);
         else
             preferredPlans.append(plan);
     }
 
-    QJsonArray matchedPlans;
-    const QJsonArray candidatePlans = preferredPlans.isEmpty() ? fallbackPlans : preferredPlans;
-    for (const QJsonValue &value : candidatePlans)
-    {
-        const QJsonObject plan = value.toObject();
-        if (plan.value("serviceId").toInt() == 0 || plan.value("appAsId").toString().isEmpty())
-            continue;
-        matchedPlans.append(plan);
-    }
+    const QJsonArray matchedPlans = preferredPlans.isEmpty() ? fallbackPlans : preferredPlans;
 
     if (matchedPlans.isEmpty())
     {
@@ -251,7 +246,7 @@ ServiceResult AccountSetService::listAccountSets(const SessionInfo &session) con
         }
 
         const QJsonObject root = doc.object();
-        if (root.value("state").toInt() != 1000)
+        if (root.value("state").toInt() != 1000 || !root.value("data").toObject().value("accountList").isArray())
         {
             QJsonObject failure;
             failure["serviceId"] = serviceId;
@@ -266,7 +261,8 @@ ServiceResult AccountSetService::listAccountSets(const SessionInfo &session) con
         {
             const QJsonObject obj = accountValue.toObject();
             QJsonObject item;
-            item["asId"] = obj.value("asid").toInt();
+            const auto id = obj.value("asid");
+            item["asId"] = id.isString() ? id.toString().toInt() : id.toInt();
             item["asName"] = obj.value("asname").toString();
             item["appAsId"] = obj.value("appAsId").toString();
             item["asStartDate"] = QString::number(obj.value("asStartYear").toInt()) + "-"
@@ -301,8 +297,14 @@ ServiceResult AccountSetService::deleteAccountSets(const SessionInfo &session, c
     if (!listResult.ok)
         return listResult;
 
+    return deleteSelected(session, asIds, listResult.data.value("items").toArray());
+}
+
+ServiceResult AccountSetService::deleteSelected(const SessionInfo &session, const QList<int> &asIds,
+                                                const QJsonArray &accounts) const
+{
+    ServiceResult result;
     QMap<int, QJsonObject> accountsById;
-    const QJsonArray accounts = listResult.data.value("items").toArray();
     for (const QJsonValue &value : accounts)
     {
         const QJsonObject item = value.toObject();

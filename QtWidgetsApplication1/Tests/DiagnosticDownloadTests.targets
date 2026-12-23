@@ -8,6 +8,9 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)DiagnosticDownloadTests.cpp;Common\LocalToolServer.cpp;DiagnosticDownloadWidget.cpp">
       <AdditionalIncludeDirectories>$(MSBuildProjectDirectory);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
+    <ClCompile Include="Common\WecomBrowser.cpp;Common\WecomDataOperation.cpp;Common\WecomDocumentData.cpp;Common\WecomSessionStore.cpp" />
+    <QtMoc Include="Common\WecomBrowser.h" />
+    <QtRcc Include="Common\wecom-data.qrc" />
   </ItemGroup>
   <ItemDefinitionGroup><Link><SubSystem>Console</SubSystem></Link></ItemDefinitionGroup>
 </Project>

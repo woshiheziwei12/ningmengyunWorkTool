@@ -16,6 +16,9 @@ public:
     ServiceResult listAccountSets(const SessionInfo &session) const;
     ServiceResult deleteAccountSets(const SessionInfo &session, const QList<int> &asIds) const;
 
+    ServiceResult deleteSelected(const SessionInfo &session, const QList<int> &asIds,
+                                 const QJsonArray &accounts) const;
+
 private:
     QString buildCookieString(const SessionInfo &session, int serviceId) const;
     int m_timeoutMs;

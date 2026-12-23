@@ -2,7 +2,7 @@
 
 #include "accountsetservice.h"
 #include "cliresult.h"
-#include "lemoncofighelper.h"
+#include "../QtWidgetsApplication1/lemoncofighelper.h"
 #include "networkutils.h"
 
 #include <QCoreApplication>
@@ -91,7 +91,7 @@ BackupService::BackupService(int timeoutMs)
 
 ServiceResult BackupService::backupAccountSets(const SessionInfo &session, const QList<int> &asIds,
                                                const QString &outputDir, int pollIntervalMs,
-                                               int maxWaitMs) const
+                                               int maxWaitMs, const QJsonArray *resolved) const
 {
     ServiceResult result;
     if (asIds.isEmpty())
@@ -115,13 +115,15 @@ ServiceResult BackupService::backupAccountSets(const SessionInfo &session, const
         return result;
     }
 
-    AccountSetService accountSetService(m_timeoutMs);
-    const ServiceResult listResult = accountSetService.listAccountSets(session);
-    if (!listResult.ok)
-        return listResult;
-
+    QJsonArray accounts;
+    if (resolved) {
+        accounts = *resolved;
+    } else {
+        const auto listResult = AccountSetService(m_timeoutMs).listAccountSets(session);
+        if (!listResult.ok) return listResult;
+        accounts = listResult.data.value("items").toArray();
+    }
     QMap<int, QJsonObject> accountsById;
-    const QJsonArray accounts = listResult.data.value("items").toArray();
     for (const QJsonValue &value : accounts)
     {
         const QJsonObject item = value.toObject();
@@ -230,7 +232,13 @@ ServiceResult BackupService::backupAccountSets(const SessionInfo &session, const
             }
 
             const QJsonObject pollRoot = QJsonDocument::fromJson(pollResp.body).object();
-            progress = pollRoot.value("data").toObject().value("progress").toInt();
+            progress = pollRoot.value("data").toObject().value("progress").toInt(-1);
+            if (progress < 0 || (pollRoot.contains("state") && pollRoot.value("state").toInt() != 1000))
+            {
+                pollFailed = true;
+                pollError = pollRoot.value("msg").toString(QStringLiteral("备份进度响应无效"));
+                break;
+            }
             item["progress"] = progress;
             if (progress >= 100)
                 break;
@@ -272,10 +280,12 @@ ServiceResult BackupService::backupAccountSets(const SessionInfo &session, const
 
             HttpRequestSpec realDownloadReq;
             realDownloadReq.method = "GET";
-            realDownloadReq.url = QUrl(location);
+            realDownloadReq.url = redirectReq.url.resolved(QUrl(location));
             realDownloadReq.timeoutMs = m_timeoutMs;
             realDownloadReq.rawHeaders = jproHeaders();
-            realDownloadReq.rawHeaders.append(qMakePair(QByteArray("Cookie"), buildCookieString(session, serviceId).toUtf8()));
+            if (realDownloadReq.url.scheme() == redirectReq.url.scheme()
+                && realDownloadReq.url.authority() == redirectReq.url.authority())
+                realDownloadReq.rawHeaders.append(qMakePair(QByteArray("Cookie"), buildCookieString(session, serviceId).toUtf8()));
             downloadResp = sendHttpRequest(realDownloadReq);
         }
 
@@ -284,6 +294,15 @@ ServiceResult BackupService::backupAccountSets(const SessionInfo &session, const
             item["ok"] = false;
             item["message"] = downloadResp.timedOut ? QStringLiteral("下载备份文件超时") : QStringLiteral("下载备份文件失败：") + downloadResp.errorString;
             item["details"] = httpDetails(downloadResp);
+            ++failedCount;
+            items.append(item);
+            continue;
+        }
+
+        if (!downloadResp.body.startsWith("PK"))
+        {
+            item["ok"] = false;
+            item["message"] = QStringLiteral("下载内容缺少 ZIP 文件头，请核对备份服务响应");
             ++failedCount;
             items.append(item);
             continue;
@@ -301,7 +320,7 @@ ServiceResult BackupService::backupAccountSets(const SessionInfo &session, const
         }
 
         QFile outFile(localFilePath);
-        if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        if (!outFile.open(QIODevice::WriteOnly | QIODevice::NewOnly))
         {
             item["ok"] = false;
             item["message"] = QStringLiteral("保存备份文件失败：") + outFile.errorString();
@@ -309,7 +328,15 @@ ServiceResult BackupService::backupAccountSets(const SessionInfo &session, const
             items.append(item);
             continue;
         }
-        outFile.write(downloadResp.body);
+        if (outFile.write(downloadResp.body) != downloadResp.body.size() || !outFile.flush())
+        {
+            outFile.remove();
+            item["ok"] = false;
+            item["message"] = QStringLiteral("备份文件未完整写入");
+            ++failedCount;
+            items.append(item);
+            continue;
+        }
         outFile.close();
 
         item["ok"] = true;

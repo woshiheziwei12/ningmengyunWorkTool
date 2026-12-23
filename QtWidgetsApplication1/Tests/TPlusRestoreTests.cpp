@@ -37,6 +37,72 @@ class TPlusRestoreTests : public QObject
 {
     Q_OBJECT
 private slots:
+    void zipInput_data()
+    {
+        // A two-entry ZIP containing a minimal T+ manifest and an eight-byte MSSQLBAK header.
+        const auto zip = QByteArray::fromBase64(
+            "UEsDBBQAAAAIAE1OlV32Hw6OegAAAMAAAAARAAAAQWRkaXRpb25hbFhtbC54bWyzcUpMzi4tcMvMSXVM"
+            "ScksyczPS8zxzEvLt7NxKfZLzE21C3ULcUksSYwPSS0usdGHCto4Jifnl+aVgDkQGWQRm8jUxCI7IwMj"
+            "Ext9MNPGpbQoEWS4nZGNPpxtE5ZaVJyZn+dXmmtnZKBnYADFRsYWNvpIcjb6OF0JAFBLAwQUAAAACABN"
+            "TpVdKj9e4AoAAAAIAAAACgAAAHNhbXBsZS5iYWvzDQ4O9HFy9AYAUEsBAhQAFAAAAAgATU6VXfYfDo56"
+            "AAAAwAAAABEAAAAAAAAAAAAAAIABAAAAAEFkZGl0aW9uYWxYbWwueG1sUEsBAhQAFAAAAAgATU6VXSo/"
+            "XuAKAAAACAAAAAoAAAAAAAAAAAAAAIABqQAAAHNhbXBsZS5iYWtQSwUGAAAAAAIAAgB3AAAA2wAAAAAA");
+        QTest::addColumn<QByteArray>("input");
+        QTest::addColumn<QString>("rejection");
+        const QByteArray body = "168\r\n" + zip + "\r\n";
+        const QByteArray chunked = body + "0\r\n\r\n";
+        QTest::newRow("plain") << zip << QString();
+        QTest::newRow("chunked") << chunked << QString();
+        QTest::newRow("split-signature") << ("1\r\nP\r\nA\r\n" + zip.mid(1, 10)
+            + "\r\n15d\r\n" + zip.mid(11) + "\r\n0\r\n\r\n") << QString();
+
+        const QString framing = QString::fromUtf8(u8"分块长度");
+        QTest::newRow("short-size") << ("167" + chunked.mid(3)) << framing;
+        QTest::newRow("long-size") << ("169" + chunked.mid(3)) << framing;
+        QTest::newRow("overflow") << ("FFFFFFFFFFFFFFFF" + chunked.mid(3)) << framing;
+        QTest::newRow("invalid-hex") << ("+168" + chunked.mid(3)) << framing;
+        QTest::newRow("missing-crlf") << ("168\r\n" + zip + "0\r\n\r\n") << framing;
+        QTest::newRow("missing-zero") << body << framing;
+        QTest::newRow("truncated-end") << chunked.chopped(1) << framing;
+        QTest::newRow("trailing-data") << (chunked + "x") << framing;
+        QTest::newRow("unsafe-path") << QByteArray(chunked).replace("sample.bak", "../bad.bak")
+            << QString("Unsafe ZIP entry path");
+        QTest::newRow("missing-manifest") << QByteArray(chunked).replace("AdditionalXml.xml", "AdditionalXml.bak")
+            << QString("Expected AdditionalXml.xml");
+    }
+    void zipInput()
+    {
+        QFETCH(QByteArray, input);
+        QFETCH(QString, rejection);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QFile file(dir.filePath("sample.zip"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(input), qint64(input.size()));
+        file.close();
+        T3SqlConnection options;
+        options.server.clear(); // Stop at server validation, before opening a connection.
+        const auto result = TPlusBackupRestorer::analyze(options, file.fileName(), dir.path());
+        if (rejection.isEmpty()) {
+            QVERIFY2(result.account.databaseName == "UFTData_Test", qPrintable(result.error));
+            QCOMPARE(result.error, QString::fromUtf8(u8"服务器、账号或密码格式无效。"));
+        } else {
+            QVERIFY(result.account.databaseName.isEmpty());
+            QVERIFY2(result.error.contains(rejection), qPrintable(result.error));
+        }
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), input);
+    }
+    void offlineBackupZip()
+    {
+        const QString path = qEnvironmentVariable("TPLUS_TEST_ZIP");
+        if (path.isEmpty()) QSKIP("Set TPLUS_TEST_ZIP for an offline package check.");
+        T3SqlConnection options;
+        options.server.clear();
+        const auto result = TPlusBackupRestorer::analyze(options, path, {});
+        QVERIFY2(!result.account.databaseName.isEmpty(), qPrintable(result.error));
+        QCOMPARE(result.error, QString::fromUtf8(u8"服务器、账号或密码格式无效。"));
+    }
     void manifestValidation()
     {
         TPlusAccountMetadata account; QString error;

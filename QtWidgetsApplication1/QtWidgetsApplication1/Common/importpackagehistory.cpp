@@ -119,7 +119,7 @@ bool ImportPackageHistory::recordSuccessfulUpload(
     QMutexLocker mutexLocker(&historyMutex());
     QJsonObject record;
     record.insert(QStringLiteral("importId"), trimmedImportId);
-    record.insert(QStringLiteral("uploadTime"), QDateTime::currentDateTime().toString(Qt::ISODate));
+    record.insert(QStringLiteral("uploadTime"), QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
     record.insert(QStringLiteral("fileName"), QFileInfo(zipPath).fileName());
     record.insert(QStringLiteral("serviceId"), serviceId);
     if (!environment.isEmpty() && userId > 0) {

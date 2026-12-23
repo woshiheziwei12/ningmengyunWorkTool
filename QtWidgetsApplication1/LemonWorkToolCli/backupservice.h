@@ -14,7 +14,7 @@ public:
 
     ServiceResult backupAccountSets(const SessionInfo &session, const QList<int> &asIds,
                                     const QString &outputDir, int pollIntervalMs = 3000,
-                                    int maxWaitMs = 600000) const;
+                                    int maxWaitMs = 600000, const QJsonArray *resolved = nullptr) const;
 
 private:
     QString buildCookieString(const SessionInfo &session, int serviceId) const;

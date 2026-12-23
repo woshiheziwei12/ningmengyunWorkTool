@@ -55,6 +55,9 @@ struct BalanceImportOutcome
 
 namespace SubjectBalanceImport
 {
+QString historyPath();
+QJsonArray readRecords(const QString &path);
+QString saveRecord(const QString &path, const QJsonObject &record);
 QList<BalanceImportSoftware> softwareCatalog(QString *error = nullptr);
 QList<BalanceImportSoftware> applyRequirements(const QJsonArray &requirements, QString *error = nullptr);
 QString validate(const BalanceImportInput &input, const BalanceImportSession &session,
@@ -104,6 +107,7 @@ public:
                 const QList<BalanceImportSoftware> &catalog);
     void query(const QString &importId, const BalanceImportSession &session);
     void stopQuery();
+    void setAutoPoll(bool enabled) { m_autoPoll = enabled; }
 
 signals:
     void accepted(const QString &importId);
@@ -126,5 +130,5 @@ private:
     BalanceImportSession m_session;
     std::function<QString()> m_tokenProvider;
     QString m_importId;
-    bool m_busy = false, m_submitting = false;
+    bool m_busy = false, m_submitting = false, m_autoPoll = true;
 };

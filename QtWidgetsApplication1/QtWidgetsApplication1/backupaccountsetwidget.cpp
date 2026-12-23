@@ -32,7 +32,7 @@
 #include <QNetworkCookie>
 
 namespace {
-const QString restoreHint = QStringLiteral("选中账套后，拖入一个 ZIP 即可直接恢复。未选中时，可将文件拖到目标账套行。\n保留本地文件和已有账套。无论恢复成功或失败，都会清理本次上传的云端副本。");
+const QString restoreHint = QStringLiteral("拖入 ZIP 即可直接恢复。未选择账套时，默认使用第一个账套，也可将文件拖到指定账套行。\n保留本地文件和已有账套。无论恢复成功或失败，都会清理本次上传的云端副本。");
 }
 
 BackupAccountSetWidget::BackupAccountSetWidget(GlobalData *globalData, QWidget *parent, bool restore,
@@ -575,23 +575,27 @@ void BackupAccountSetWidget::dragEnterEvent(QDragEnterEvent *event)
     event->accept();
 }
 
+int BackupAccountSetWidget::selectRestoreRow(int dropRow)
+{
+    const auto selected = m_pAccountTable->selectionModel()->selectedRows(1);
+    int row = selected.isEmpty() ? dropRow : selected.first().row();
+    if (row < 0) row = 0;
+    if (row >= m_accountSetList.size()) return -1;
+    if (selected.isEmpty()) m_pAccountTable->selectRow(row);
+    return row;
+}
+
 void BackupAccountSetWidget::dropEvent(QDropEvent *event)
 {
     const auto path = droppedBackup(event);
     if (path.isEmpty()) return event->ignore();
 
-    const auto selected = m_pAccountTable->selectionModel()->selectedRows(1);
     auto *viewport = m_pAccountTable->viewport();
     const auto point = viewport->mapFrom(this, event->pos());
-    int row = selected.isEmpty() ? -1 : selected.first().row();
-    if (row < 0 && viewport->rect().contains(point)) row = m_pAccountTable->indexAt(point).row();
-    if (row < 0 || row >= m_accountSetList.size()) {
-        m_restoreStatus->setText(QStringLiteral("请将 ZIP 拖到目标账套行，或先选中一个账套再拖入。"));
-        return event->ignore();
-    }
+    const int row = selectRestoreRow(viewport->rect().contains(point) ? m_pAccountTable->indexAt(point).row() : -1);
+    if (row < 0) return event->ignore();
     event->setDropAction(Qt::CopyAction);
     event->accept();
-    m_pAccountTable->selectRow(row);
     setBackupFile(path);
     runCloudRestore(m_accountSetList.at(row));
 }
@@ -604,12 +608,12 @@ void BackupAccountSetWidget::setBackupFile(const QString &path)
 
 void BackupAccountSetWidget::startCloudRestore()
 {
-    const auto rows = m_pAccountTable->selectionModel()->selectedRows(1);
-    if (rows.size() != 1 || rows.first().row() >= m_accountSetList.size()) {
-        m_restoreStatus->setText(QStringLiteral("请在上方选择一个账套，用于暂存本次上传的备份包。"));
+    const int row = selectRestoreRow();
+    if (row < 0) {
+        m_restoreStatus->setText(QStringLiteral("没有可用于暂存备份包的账套。"));
         return;
     }
-    const auto account = m_accountSetList.at(rows.first().row());
+    const auto account = m_accountSetList.at(row);
     if (savePath().isEmpty()) onBrowseSavePath();
     if (savePath().isEmpty()) return;
 

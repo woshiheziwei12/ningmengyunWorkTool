@@ -1,6 +1,6 @@
 #include "networkutils.h"
 
-#include "httprequesthelper.h"
+#include "../QtWidgetsApplication1/httprequesthelper.h"
 
 #include <QEventLoop>
 #include <QMap>

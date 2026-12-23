@@ -47,12 +47,14 @@ QJsonArray describeInstances(const QStringList &instances)
 }
 }
 
-BakLocalCommands::BakLocalCommands(QObject *parent) : QObject(parent) {}
+BakLocalCommands::BakLocalCommands(QObject *parent)
+    : QObject(parent), m_discover(LocalSqlInstances::discover), m_open(DatabaseCleaner::openLocalSession) {}
 
 void BakLocalCommands::setBusy(bool busy)
 {
     m_busy = busy;
     setProperty("sessionBusyBakCli", busy);
+    if (busyChanged) busyChanged(busy);
 }
 
 void BakLocalCommands::dispatch(const QJsonObject &request, LocalToolServer::Reply reply)
@@ -66,10 +68,12 @@ void BakLocalCommands::dispatch(const QJsonObject &request, LocalToolServer::Rep
     const QStringList common{"action", "protocolVersion"};
     QStringList allowed = common;
     if (action == "inspect") allowed << "input" << "stagingDirectory" << "platform" << "instance";
-    else if (action == "restore") allowed << "catalogId" << "set" << "instance" << "database";
-    else if (action == "status") allowed << "jobId";
+    else if (action == "restore") allowed << "catalogId" << "set" << "instance" << "database" << "allYears";
+    else if (action == "status" || action == "cleanup_status") allowed << "jobId";
+    else if (action == "cleanup_apply") allowed << "confirm";
+    else if (action == "cleanup_preview") allowed = common;
     else {
-        reply(LocalToolServer::error("unsupported_action", QStringLiteral("本机 BAK 接口支持 inspect、restore 和 status。")));
+        reply(LocalToolServer::error("unsupported_action", QStringLiteral("本机数据库接口不支持该操作。")));
         return;
     }
     for (const auto &key : request.keys()) {
@@ -79,6 +83,11 @@ void BakLocalCommands::dispatch(const QJsonObject &request, LocalToolServer::Rep
         }
     }
 
+    if (action == "cleanup_status") {
+        if (m_cleanupJob.isEmpty() || (request.contains("jobId") && request.value("jobId") != m_cleanupJob.value("jobId")))
+            return reply(LocalToolServer::error("cleanup_job_not_found", QStringLiteral("没有对应的本地清库任务。")));
+        return reply(LocalToolServer::success(m_cleanupJob));
+    }
     if (action == "status") {
         const auto jobId = request.value("jobId");
         if (!m_jobs.isEmpty() && jobId.isUndefined()) {
@@ -94,9 +103,11 @@ void BakLocalCommands::dispatch(const QJsonObject &request, LocalToolServer::Rep
         return;
     }
     if (m_busy) {
-        reply(LocalToolServer::error("busy", QStringLiteral("工作助手正在读取或恢复 BAK，请查看当前任务。")));
+        reply(LocalToolServer::error("busy", QStringLiteral("工作助手正在处理本地数据库任务，请稍后重试。")));
         return;
     }
+    if (action == "cleanup_preview" || action == "cleanup_apply")
+        return cleanup(action == "cleanup_apply", request.value("confirm").toString(), std::move(reply));
     if (action == "inspect") inspect(request, std::move(reply));
     else restore(request, std::move(reply));
 }
@@ -183,6 +194,7 @@ void BakLocalCommands::inspect(const QJsonObject &request, LocalToolServer::Repl
         m_catalogId = newId();
         m_stagingDirectory = staging;
         details["catalogId"] = m_catalogId;
+        if (m_platformCatalog.restoreYears) details["canRestoreAllYears"] = true;
         reply(LocalToolServer::success(details));
     });
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
@@ -229,14 +241,21 @@ void BakLocalCommands::restore(const QJsonObject &request, LocalToolServer::Repl
     BakBackupBatch selected;
     if (generic) selected.entries.append(entry);
     const auto platformRestore = m_platformCatalog.restore;
+    const bool allYears = request.value("allYears").toBool();
+    if (request.contains("allYears") && (!allYears || !m_platformCatalog.restoreYears
+        || set != 1 || database != row.value("database").toString())) {
+        return reply(LocalToolServer::error("invalid_backup_set",QStringLiteral("仅同一 T3/T6 账套的不同年度可按原库名整体恢复。")));
+    }
+    const auto restoreYears = m_platformCatalog.restoreYears;
     const QString staging = m_stagingDirectory;
     m_jobs.append(QJsonObject{{"jobId", newId()}, {"catalogId", m_catalogId}, {"set", set},
         {"instance", instance}, {"database", database}, {"platform", platform}, {"status", "running"}, {"finished", false}});
+    if (allYears) m_jobs.last()["allYears"] = true;
     if (m_jobs.size() > RetainedJobs) m_jobs.removeFirst();
     setBusy(true);
     const auto result = std::make_shared<T3RestoreResult>();
     const auto accounts = std::make_shared<QJsonArray>();
-    auto *worker = QThread::create([selected, result, accounts, staging, instance, database, platformRestore, platform, set]() {
+    auto *worker = QThread::create([selected, result, accounts, staging, instance, database, platformRestore, platform, set, allYears, restoreYears]() {
         try {
             const auto instances = LocalSqlInstances::discover();
             const auto drivers = T3BackupRestorer::availableDrivers();
@@ -248,12 +267,25 @@ void BakLocalCommands::restore(const QJsonObject &request, LocalToolServer::Repl
             connection.server = instance;
             connection.driver = drivers.first();
             if (platformRestore) {
-                *result = platformRestore(set - 1, database);
+                *result = allYears ? restoreYears() : platformRestore(set - 1, database);
                 if (result->error.isEmpty() && !result->stopped && !result->items.isEmpty()
                     && std::all_of(result->items.cbegin(), result->items.cend(), [](const auto &item) { return item.success; })) {
                     const auto registration = result->items.first().sudaRegistration;
-                    if (registration.isEmpty())
+                    if (registration.isEmpty()) {
                         *accounts = PlatformBackupRestore::verify(platform, connection, database, &result->error);
+                        if (allYears && result->error.isEmpty()) {
+                            for (const auto &item : result->items) {
+                                bool found = false;
+                                for (const auto &entry : *accounts)
+                                    if (entry.toObject().value("id").toString().compare(item.database, Qt::CaseInsensitive) == 0)
+                                        found = true;
+                                if (!found) {
+                                    result->error = QStringLiteral("年度库已恢复，账套列表未找到 %1。").arg(item.database);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     else if (registration.value("registered").toBool())
                         accounts->append(QJsonObject{{"id",registration.value("controlDatabase").toString() + ',' + registration.value("accountKey").toString()},
                             {"name",registration.value("company")}});
@@ -299,4 +331,123 @@ void BakLocalCommands::restore(const QJsonObject &request, LocalToolServer::Repl
     connect(worker, &QThread::finished, worker, &QObject::deleteLater);
     worker->start();
     reply(LocalToolServer::success(m_jobs.last()));
+}
+
+namespace {
+using Catalogs = QVector<DatabaseCleaner::Catalog>;
+
+QJsonObject describeCleanup(const Catalogs &catalogs)
+{
+    int count = 0, skipped = 0;
+    QJsonArray instances;
+    for (const auto &catalog : catalogs) {
+        QJsonArray databases;
+        if (!catalog.error.isEmpty()) ++skipped;
+        for (const auto &db : catalog.databases) {
+            databases.append(QJsonObject{{"name",db.name},{"state",db.state},{"snapshot",db.sourceId != 0}});
+            ++count;
+        }
+        instances.append(QJsonObject{{"instance",catalog.localInstance},{"server",catalog.server},
+            {"databases",databases},{"error",catalog.error}});
+    }
+    return {{"instances",instances},{"count",count},{"skipped",skipped},
+        {"warning",QStringLiteral("仅清理列出的本机非系统数据库和快照。会断开连接、回滚未提交事务，永久删除无法撤销。")}};
+}
+
+QJsonObject executeCleanup(const Catalogs &plan, const Catalogs &current, const DatabaseCleaner::OpenLocal &open)
+{
+    // Recheck every instance before the first drop. removeSelected also verifies
+    // each database on the very connection that performs the operation.
+    bool matches = !plan.isEmpty() && plan.size() == current.size();
+    for (int i = 0; matches && i < plan.size(); ++i) {
+        const auto &before = plan.at(i);
+        const auto &now = current.at(i);
+        matches = before.error.isEmpty() ? DatabaseCleaner::sameCatalog(before, now)
+            : before.localInstance == now.localInstance && !now.error.isEmpty();
+    }
+    if (!matches)
+        return {{"status","failed"},{"error",QStringLiteral("实例或数据库清单已变化，未执行删除，请重新预览。")},{"deleted",0}};
+
+    QJsonArray instances;
+    int deleted = 0, skipped = 0;
+    bool complete = true;
+    for (const auto &catalog : plan) {
+        const auto endpoint = catalog.localInstance;
+        QJsonObject row{{"instance",endpoint},{"server",catalog.server}};
+        if (!catalog.error.isEmpty()) {
+            ++skipped;
+            row["error"] = catalog.error;
+        } else if (!catalog.databases.isEmpty()) {
+            DatabaseCleaner::Result result;
+            try {
+                auto session = open(endpoint);
+                if (session) result = DatabaseCleaner::removeSelected(*session,catalog);
+                else result.error = QStringLiteral("无法建立清理连接。");
+            } catch (...) { result.error = QStringLiteral("清理时发生异常，请复核实例状态。"); }
+            QJsonArray items;
+            for (const auto &item : result.items) {
+                items.append(QJsonObject{{"database",item.name},{"success",item.success},{"error",item.error}});
+                if (item.success) ++deleted;
+                else complete = false;
+            }
+            row["items"] = items;
+            row["remaining"] = QJsonArray::fromStringList(result.remaining);
+            row["error"] = result.error;
+            if (result.stopped || !result.error.isEmpty() || !result.remaining.isEmpty()
+                || items.size() != catalog.databases.size()) complete = false;
+        }
+        instances.append(row);
+    }
+    const bool success = complete && !skipped;
+    return {{"instances",instances},{"status",success ? "succeeded" : "partial"},{"deleted",deleted},{"skipped",skipped},
+        {"error",success ? QString() : QStringLiteral("存在跳过、删除失败、剩余数据库或未能复核的实例，请查看逐项结果。")}};
+}
+}
+
+void BakLocalCommands::cleanup(bool execute, const QString &token, LocalToolServer::Reply reply)
+{
+    if (execute && (token.isEmpty() || token != m_confirmation || m_cleanupPlan.isEmpty()
+                    || !m_previewAge.isValid() || m_previewAge.hasExpired(300000)))
+        return reply(LocalToolServer::error("invalid_confirmation",QStringLiteral("请先预览本机清库范围，确认码五分钟内仅可使用一次。")));
+
+    m_confirmation.clear();
+    const auto plan = std::move(m_cleanupPlan);
+    m_cleanupPlan.clear();
+    setBusy(true);
+    const auto catalogs = std::make_shared<Catalogs>();
+    const auto result = std::make_shared<QJsonObject>();
+    auto *worker = QThread::create([discover=m_discover, open=m_open, execute, plan, catalogs, result]() {
+        try {
+            *catalogs = DatabaseCleaner::scanLocal(discover(),open);
+            *result = execute ? executeCleanup(plan,*catalogs,open) : describeCleanup(*catalogs);
+        } catch (...) {
+            *result = {{"status","failed"},{"error",QStringLiteral("处理本地实例时发生异常，请重新核对数据库清单。")}};
+        }
+    });
+    connect(worker,&QThread::finished,this,[this,execute,reply,catalogs,result]() {
+        setBusy(false);
+        if (execute) {
+            (*result)["jobId"] = m_cleanupJob.value("jobId");
+            (*result)["finished"] = true;
+            m_cleanupJob = *result;
+            return;
+        }
+        if (catalogs->isEmpty() || result->contains("error"))
+            return reply(LocalToolServer::error("cleanup_scan_failed",result->value("error").toString(
+                QStringLiteral("未发现本地 SQL Server 实例。"))));
+        (*result)["preview"] = true;
+        if (result->value("count").toInt() > 0) {
+            m_cleanupPlan = std::move(*catalogs);
+            m_confirmation = newId();
+            m_previewAge.start();
+            (*result)["confirm"] = m_confirmation;
+            (*result)["expiresInSeconds"] = 300;
+        } else if (result->value("skipped").toInt() > 0)
+            return reply(LocalToolServer::error("cleanup_scan_failed",QStringLiteral("部分实例无法读取，无法确认本机已清空。"),*result));
+        reply(LocalToolServer::success(*result));
+    });
+    connect(worker,&QThread::finished,worker,&QObject::deleteLater);
+    if (execute) m_cleanupJob = {{"jobId",newId()},{"finished",false},{"status","running"}};
+    worker->start();
+    if (execute) reply(LocalToolServer::success(m_cleanupJob));
 }

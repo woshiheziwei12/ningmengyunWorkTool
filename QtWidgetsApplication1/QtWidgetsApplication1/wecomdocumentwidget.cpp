@@ -258,6 +258,11 @@ void WecomDocumentWidget::saveEditorSession()
     });
 }
 
+WecomBrowser *WecomDocumentWidget::createDocumentPeer()
+{
+    return m_browser->createVerificationBrowser();
+}
+
 void WecomDocumentWidget::handleEditorRequest(const QJsonObject &request, WecomLocalServer::Reply reply)
 {
     if (request.value("protocolVersion") != QJsonValue(LocalToolEndpoint::ProtocolVersion)) {

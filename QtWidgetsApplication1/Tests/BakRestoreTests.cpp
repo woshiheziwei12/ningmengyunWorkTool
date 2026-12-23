@@ -335,6 +335,13 @@ void runSudaSdfTests();
 void runBakRestoreTests()
 {
     runSudaSdfTests();
+    const T3BackupSet year1{1,"UFDATA_001_2024"}, year2{2,"UFData_001_2025"};
+    checkBak(PlatformBackupRestore::canGroupT3Years({year1,year2}), "group same T3 account across years");
+    checkBak(!PlatformBackupRestore::canGroupT3Years({year1})
+        && !PlatformBackupRestore::canGroupT3Years({year1,{2,"UFData_001_2024"}})
+        && !PlatformBackupRestore::canGroupT3Years({year1,{2,"UFData_002_2025"}})
+        && !PlatformBackupRestore::canGroupT3Years({year1,{2,"UFSystem"}}),
+        "never auto-group duplicates, mixed accounts or invalid rows");
     {
         QTemporaryDir temp;
         checkBak(temp.isValid(), "LBK temp");

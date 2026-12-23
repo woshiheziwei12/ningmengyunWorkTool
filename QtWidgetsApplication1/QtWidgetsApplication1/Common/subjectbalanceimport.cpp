@@ -12,9 +12,49 @@
 #include <QNetworkReply>
 #include <QSet>
 #include <QSaveFile>
+#include <QLockFile>
 #include <QStandardPaths>
 #include <QUrlQuery>
 #include <QUuid>
+
+namespace SubjectBalanceImport {
+QString historyPath()
+{
+    return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation))
+        .filePath("LemonCloud/LemonWorkTool/subject_balance_import_history.json");
+}
+
+QJsonArray readRecords(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    return QJsonDocument::fromJson(file.readAll()).array();
+}
+
+QString saveRecord(const QString &path, const QJsonObject &record)
+{
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QLockFile lock(path + ".lock");
+    if (!lock.tryLock(100)) {
+        return QStringLiteral("历史记录正在被使用，保存失败；请保留上方任务编号。");
+    }
+    QJsonArray records;
+    records.append(record);
+    for (const auto &entry : readRecords(path)) {
+        const auto old = entry.toObject();
+        if (old.value("importId") == record.value("importId") && old.value("host") == record.value("host")
+            && old.value("owner") == record.value("owner") && old.value("serviceId") == record.value("serviceId")
+            && old.value("environment") == record.value("environment")) continue;
+        if (records.size() >= 100) break;
+        records.append(entry);
+    }
+    QSaveFile file(path);
+    const auto bytes = QJsonDocument(records).toJson();
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+        return QStringLiteral("保存历史记录失败，请保留上方任务编号。");
+    return {};
+}
+}
 
 namespace {
 QJsonValue responseField(const QJsonObject &object, const QString &name)
@@ -520,13 +560,19 @@ void SubjectBalanceImportClient::watch(QNetworkReply *reply, bool submission)
             m_importId = responseField(root, "Data").toString();
             if (QUuid(m_importId).isNull()) { finishError(QStringLiteral("提交响应缺少有效任务编号"), true); return; }
             m_submitting = false;
+            if (!m_autoPoll) {
+                m_session.token.clear();
+                setBusy(false);
+                emit accepted(m_importId);
+                return;
+            }
             emit accepted(m_importId);
             emit progress(QStringLiteral("任务已受理，正在查询导账结果…"));
             poll();
         } else {
             const auto result = SubjectBalanceImport::parseOutcome(body, m_importId);
             if (result.status < 0) { finishError(result.error); return; }
-            if (result.status == 0) {
+            if (result.status == 0 && m_autoPoll) {
                 emit progress(QStringLiteral("正在导账，10 秒后继续查询…"));
                 m_pollTimer.start();
             } else {

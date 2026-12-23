@@ -6,7 +6,6 @@
 #include <QMouseEvent>
 #include <QDesktopServices>
 #include <QSslSocket>
-#include <QTimer>
 
 StartUpWindow::StartUpWindow(GlobalData *globalData, QWidget *parent, const QString &credentialsDirectory) :
     QDialog(parent),
@@ -53,7 +52,7 @@ StartUpWindow::StartUpWindow(GlobalData *globalData, QWidget *parent, const QStr
 
     m_pPwdLoginForm = new PwdLoginWidget(m_pGlobalData, this, credentialsDirectory);
     ui->loginWidget->addWidget(m_pPwdLoginForm);
-    connect(m_pPwdLoginForm, &PwdLoginWidget::login_success, this, &StartUpWindow::on_login_success);
+    connect(m_pPwdLoginForm, &PwdLoginWidget::login_success, this, &QDialog::accept);
     connect(m_pPwdLoginForm, &PwdLoginWidget::loginBusyChanged, this, [this](bool busy) {
         ui->loginEnvironment->setEnabled(!busy && !m_environmentLocked);
         ui->btnRegistor->setEnabled(!busy);
@@ -127,18 +126,14 @@ void StartUpWindow::prepareEnvironmentSwitch()
 {
     m_environmentLocked = true;
     ui->loginEnvironment->setEnabled(false);
-    if (m_pPwdLoginForm->hasSavedPassword())
-        QTimer::singleShot(0, m_pPwdLoginForm, [this]() { emit m_pPwdLoginForm->tologin(); });
-}
-
-void StartUpWindow::closeEvent(QCloseEvent *event)
-{
-    event->accept();
-}
-
-void StartUpWindow::on_login_success()
-{
-    this->close();
+    ui->labelPasswordLogin->setText(QStringLiteral("切换环境 · 登录"));
+    setWindowModality(Qt::ApplicationModal);
+    if (!m_pPwdLoginForm->hasSavedPassword()) {
+        show();
+        return;
+    }
+    connect(m_pPwdLoginForm, &PwdLoginWidget::loginFailed, this, &QWidget::show);
+    m_pPwdLoginForm->loginWithSavedPassword();
 }
 
 void StartUpWindow::on_btnRegistor_clicked()

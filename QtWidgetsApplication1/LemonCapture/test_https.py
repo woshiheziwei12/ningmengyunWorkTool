@@ -14,7 +14,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
-from engine import Options, Reporter, create_master, run_master, local_mode
+from engine import Options, Reporter, create_master, run_master, local_mode, LIMIT, body, headers
+from mitmproxy import http
 from mitmproxy.proxy.mode_servers import LocalRedirectorInstance
 
 
@@ -99,11 +100,35 @@ def make_server(folder):
     return context, crt
 
 
+REQUEST_DATA = b'{"payload":"' + b'x' * (256 * 1024) + b'"}'
+RESPONSE_DATA = b'{"result":"ok","token":"fake-token","payload":"' + b'y' * (256 * 1024) + b'"}'
+
+
+def check_limits():
+    message = http.Response.make(200, b'x' * LIMIT, {"Content-Type": "text/plain"})
+    assert len(body(message)["text"]) == LIMIT
+    message.content += b'x'
+    assert body(message) == {"omitted": True}
+    for i in range(501):
+        message.headers.add(f"X-Large-{i}", "v")
+    captured = headers(message)
+    assert len(captured) == 500
+    message.headers.clear()
+    message.headers.add("X-Large-0", "v" * 65537)
+    captured = headers(message)
+    assert len(next(h["value"] for h in captured if h["name"] == "X-Large-0")) == 65536
+    for i in range(20):
+        message.headers.add(f"X-Overflow-{i}", "v" * 65536)
+    assert "省略" in headers(message)[0]["name"]
+    print("LIMITS PASS: 4 MiB body boundary, 500 headers, 64 Ki character header values")
+
+
 async def serve(reader, writer):
     await reader.readuntil(b"\r\n\r\n")
-    assert await reader.readexactly(7) == b'{"a":1}'
-    data = b'{"result":"ok","token":"fake-token"}'
+    assert await reader.readexactly(len(REQUEST_DATA)) == REQUEST_DATA
+    data = RESPONSE_DATA
     writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
+                 b"Set-Cookie: session=fake-token\r\nX-Custom: response-value\r\n"
                  b"Content-Length: %d\r\n\r\n" % len(data) + data)
     await writer.drain()
     writer.close()
@@ -134,19 +159,25 @@ async def test(folder):
         trust = ssl.create_default_context(cafile=str(folder/"ca"/"mitmproxy-ca-cert.pem"))
         await writer.start_tls(trust,server_hostname="localhost")
         writer.write(f"POST /demo?x=1 HTTP/1.1\r\nHost: localhost:{origin}\r\n".encode()
-                     + b"Authorization: Bearer dummy-secret\r\nX-Request-ID: test-42\r\nContent-Type: application/json\r\n"
-                       b"Content-Length: 7\r\nConnection: close\r\n\r\n"+b'{"a":1}')
+                     + b"Authorization: Bearer dummy-secret\r\nCookie: session=dummy-secret\r\nX-Custom: request-value\r\nX-Request-ID: test-42\r\nContent-Type: application/json\r\n"
+                     + f"Content-Length: {len(REQUEST_DATA)}\r\nConnection: close\r\n\r\n".encode() + REQUEST_DATA)
         result = await asyncio.wait_for(reader.read(), 6)
         assert b'"result":"ok"' in result, result[:200]
         writer.close()
         assert events[-1][0] == "ENTRY", events
         item = events[-1][1]
-        assert item["request"]["postData"]["text"] == '{"a":1}'
+        assert item["request"]["postData"]["text"] == REQUEST_DATA.decode()
         assert item["request"]["url"].startswith("https://localhost:")
-        assert '"result":"ok"' in item["response"]["content"]["text"]
-        assert "dummy-secret" not in json.dumps(item)
+        assert item["response"]["content"]["text"] == RESPONSE_DATA.decode()
+        request_headers = {h["name"].lower(): h["value"] for h in item["request"]["headers"]}
+        response_headers = {h["name"].lower(): h["value"] for h in item["response"]["headers"]}
+        assert request_headers["authorization"] == "Bearer dummy-secret"
+        assert request_headers["cookie"] == "session=dummy-secret"
+        assert request_headers["x-custom"] == "request-value"
+        assert response_headers["set-cookie"] == "session=fake-token"
+        assert response_headers["x-custom"] == "response-value"
         assert any(h["value"] == "test-42" for h in item["request"]["headers"])
-        print("HTTPS PASS: verified TLS on both legs, request + response JSON, credential header masked")
+        print("HTTPS PASS: verified TLS on both legs, request + response JSON and original header values")
     finally:
         master.shutdown()
         await task
@@ -161,6 +192,7 @@ if __name__ == "__main__":
         except ValueError:
             continue
         raise AssertionError("invalid process scope accepted")
+    check_limits()
     print("SCOPE PASS: invalid and duplicate targets refused")
     with tempfile.TemporaryDirectory() as tmp:
         asyncio.run(asyncio.wait_for(test(Path(tmp)),20))

@@ -115,14 +115,19 @@ bool dropFiles(QWidget *target, const QPoint &point, const QList<QUrl> &urls)
     return drop.isAccepted();
 }
 
-void testRestoreDrop(const QString &path, bool multiple)
+enum class DropTarget { Single, DefaultFirst, Selected, SecondRow };
+
+void testRestoreDrop(const QString &path, DropTarget target)
 {
     GlobalData data;
     MockNetwork network;
+    const bool multiple = target != DropTarget::Single;
     network.scenario = multiple ? Rejected : Success;
     network.expectedCookie = "service-id=45";
-    if (multiple) network.accounts.append(QJsonObject{{"asid", 321}, {"appAsId", "other"}, {"asname", "Other"}});
+    const QJsonObject other{{"asid", 321}, {"appAsId", "other"}, {"asname", "Other"}};
+    if (target == DropTarget::Selected || target == DropTarget::SecondRow) network.accounts.append(other);
     network.accounts.append(QJsonObject{{"asid", 123}, {"appAsId", "origin"}, {"asname", "Origin"}});
+    if (target == DropTarget::DefaultFirst) network.accounts.append(other);
     BackupAccountSetWidget page(&data, nullptr, true, &network);
     page.resize(900, 600);
     page.show();
@@ -135,7 +140,21 @@ void testRestoreDrop(const QString &path, bool multiple)
     check(table->rowCount() == network.accounts.size() && table->isVisible(), "load simulated staging accounts");
     check(!dropFiles(edit, {5, 5}, {zip, zip}) && !dropFiles(edit, {5, 5}, {QUrl("https://example.org/file.zip")})
         && !dropFiles(edit, {5, 5}, {QUrl::fromLocalFile(path + ".txt")}), "reject multiple, remote and invalid files");
-    if (multiple) check(!dropFiles(edit, {5, 5}, {zip}), "no guessed target on an ambiguous drop");
+    if (target == DropTarget::DefaultFirst) {
+        table->clearSelection();
+        edit->setText(path);
+        bool confirmedFirst = false;
+        QTimer::singleShot(0, &page, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                confirmedFirst = box->icon() == QMessageBox::Question && box->text().contains("Origin");
+                box->reject();
+            }
+        });
+        page.findChild<QPushButton*>("btnRestoreAsNew")->click();
+        check(confirmedFirst && table->selectionModel()->isRowSelected(0, {}), "button defaults to first account");
+        table->clearSelection();
+    }
+    if (target == DropTarget::Selected) table->selectRow(1);
     check(network.calls == 2, "no request before valid drop");
 
     QTimer dismiss;
@@ -149,7 +168,7 @@ void testRestoreDrop(const QString &path, bool multiple)
     });
     dismiss.start(10);
     const auto rowCenter = table->visualItemRect(table->item(table->rowCount() - 1, 1)).center();
-    check(multiple ? dropFiles(table->viewport(), rowCenter, {zip}) : dropFiles(edit, {5, 5}, {zip}),
+    check(target == DropTarget::SecondRow ? dropFiles(table->viewport(), rowCenter, {zip}) : dropFiles(edit, {5, 5}, {zip}),
         "drop on row or file field starts restore");
     check(page.property("sessionBusyCloudTask").toBool() && network.calls == 3, "starts on release without a button click");
     check(!dropFiles(&page, {10, 10}, {zip}), "ignore repeated drops while busy");
@@ -200,7 +219,7 @@ void runCloudBackupRestoreTests()
         file.close();
     }
     fprintf(stdout, "PASS: cloud restore and cleanup, 9 offline scenarios\n");
-    testRestoreDrop(file.fileName(), false);
-    testRestoreDrop(file.fileName(), true);
-    fprintf(stdout, "PASS: ZIP drop starts cloud restore immediately, single and multiple accounts, cleanup and busy guards\n");
+    for (auto target : {DropTarget::Single, DropTarget::DefaultFirst, DropTarget::Selected, DropTarget::SecondRow})
+        testRestoreDrop(file.fileName(), target);
+    fprintf(stdout, "PASS: first account fallback, explicit selection, ZIP drop on row, cleanup and busy guards\n");
 }

@@ -18,6 +18,8 @@ struct XinZhongDaBackupAnalysis {
     QByteArray metadata;
     QByteArray fingerprint;
     QMap<QString, XinZhongDaTable> tables;
+    int subjectColumns = 0;
+    int departmentBalanceRows = 0;
     qint64 voucherRows = 0;
     qint64 approvedVoucherRows = 0;
     QString lastVoucherDate;

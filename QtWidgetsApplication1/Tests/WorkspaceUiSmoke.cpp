@@ -13,6 +13,7 @@
 #include "subjectconflictdialog.h"
 #include "Common/globaldata.h"
 #include "Common/LocalToolEndpoint.h"
+#include "Common/CaptureBridge.h"
 #include "Common/LocalSqlInstances.h"
 #include "Common/BakBackupRestorer.h"
 #include "Common/PlatformBackupRestore.h"
@@ -23,6 +24,7 @@
 #include <QLocalSocket>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <qt_windows.h>
 
 void runSqlInstanceTests();
 void runBakRestoreTests();
@@ -40,6 +42,49 @@ static void require(bool condition, const char *message)
 static void settle()
 {
     for (int i = 0; i < 5; ++i) QApplication::processEvents();
+}
+
+// The usual WA_DontShowOnScreen smoke window cannot check native visibility.
+static int checkTrayRestore()
+{
+    QStandardPaths::setTestModeEnabled(true);
+    GlobalData data;
+    QtWidgetsApplication1 window(&data);
+    window.show();
+    settle();
+    auto *tray = window.findChild<QSystemTrayIcon*>();
+    require(tray && tray->contextMenu(), "workspace tray menu exists");
+    QAction *open = nullptr;
+    for (auto *action : tray->contextMenu()->actions())
+        if (action->text() == QStringLiteral("打开主窗口")) open = action;
+    require(open, "tray open action exists");
+
+    const HWND hwnd = reinterpret_cast<HWND>(window.winId());
+    for (bool useMenu : {true, false}) {
+        ::ShowWindow(hwnd, SW_HIDE);
+        settle();
+        require(window.isVisible() && window.windowHandle()->isVisible() && !::IsWindowVisible(hwnd),
+            "only the native workspace is hidden");
+        if (useMenu) open->trigger();
+        else tray->activated(QSystemTrayIcon::Trigger);
+        settle();
+        require(window.isVisible() && ::IsWindowVisible(hwnd) && !::IsIconic(hwnd),
+            useMenu ? "tray menu restores native window" : "tray click restores native window");
+    }
+    if (QSystemTrayIcon::isSystemTrayAvailable()) {
+        window.showMaximized();
+        settle();
+        require(window.isMaximized() && ::IsZoomed(hwnd), "workspace starts maximized before close");
+        window.close();
+        settle();
+        require(!window.isVisible() && !::IsWindowVisible(hwnd), "close hides maximized workspace");
+        open->trigger();
+        settle();
+        require(window.isMaximized(), "Qt restores maximized state");
+        require(::IsWindowVisible(hwnd) && ::IsZoomed(hwnd), "Windows restores maximized state");
+    }
+    fprintf(stdout, "PASS: tray menu and click restore the native workspace\n");
+    return 0;
 }
 
 // Exchanges a single JSON request with an isolated workbench test pipe.
@@ -153,9 +198,9 @@ static void verifyDesktopCookie(QtWidgetsApplication1 &window, GlobalData &data)
     const auto refreshed = queryWorkspacePipe(endpoint, request).value("data").toObject();
     require(refreshed.value("ningmengCookie") == QJsonValue(data.m_strNingMengCookie), "next request reads the refreshed Cookie");
 
-    window.setEnabled(false);
+    window.setEnvironmentSwitching(true);
     require(errorCode() == "busy", "environment switch blocks Cookie reads");
-    window.setEnabled(true);
+    window.setEnvironmentSwitching(false);
     data.m_bLogin = false;
     data.m_strNingMengCookie.clear();
 }
@@ -204,6 +249,8 @@ int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
     app.setApplicationVersion(QStringLiteral(LEMON_VERSION_STRING));
+    if (app.arguments().value(1) == "--tray-restore")
+        return checkTrayRestore();
     if (app.arguments().value(1) == "--qiyou") {
         QStandardPaths::setTestModeEnabled(true);
         QSettings::setDefaultFormat(QSettings::IniFormat);
@@ -312,6 +359,31 @@ int main(int argc, char **argv)
         f.write("[]"); f.flush();
         require(f.setFileTime(QDateTime::currentDateTimeUtc().addDays(-days),QFileDevice::FileModificationTime),"age fixture");
     };
+    {
+        CaptureBridge bridge(&window);
+        QJsonObject result;
+        const auto pid=quint32(QCoreApplication::applicationPid());
+        const QJsonObject filtered{{"protocolVersion",1},{"action","export-filtered"}};
+        auto save=[&](const QJsonObject &answer){result=answer;};
+        bridge.handle(filtered,save,pid);
+        require(result.isEmpty() && !bridge.dispatch(available,0)["ok"].toBool(),"only paired helper can collect export");
+        const auto ticket=bridge.dispatch(available,pid)["data"].toObject()["exportFiltered"].toString();
+        require(!ticket.isEmpty() && bridge.dispatch(available,pid)["data"].toObject().isEmpty(),"single delivery");
+        const auto token=QUuid::createUuid().toString(QUuid::Id128);
+        QJsonObject done{{"protocolVersion",1},{"action","filtered-result"},{"ticket",ticket},{"count",30000},{"id",token}};
+        require(!bridge.dispatch(done,0)["ok"].toBool() && result.isEmpty(),"reject unpaired result");
+        QFile output(archive.filePath("manual-"+token+".json"));
+        require(output.open(QIODevice::WriteOnly|QIODevice::NewOnly),"filtered fixture");
+        output.write("[{}]"); output.close();
+        require(bridge.dispatch(done,pid)["ok"].toBool() && result["data"].toObject()["id"]==token &&
+                result["data"].toObject()["count"]==30000,"return managed export at expanded record limit");
+        output.remove();
+        require(!bridge.dispatch(done,pid)["ok"].toBool(),"reject replay");
+        bridge.handle(filtered,save,pid);
+        done["ticket"]=bridge.dispatch(available,pid)["data"].toObject()["exportFiltered"];
+        done["count"]=0;
+        require(bridge.dispatch(done,pid)["ok"].toBool() && result["error"].toObject()["code"]=="empty_filter","empty selection");
+    }
     fixture("manual-"+recent+".json",6); fixture("ai-"+expired+".json",8); fixture(expired+".json",8);
     captureRequest({{"protocolVersion",1},{"action","history"}});
     require(!archive.exists("ai-"+expired+".json") && archive.exists(expired+".json"),"remove only expired managed exports");
@@ -683,14 +755,32 @@ int main(int argc, char **argv)
     require(window.findChild<QPushButton*>("btnSwitchEnvironment")->text().contains(environmentText), "all pages show environment menu");
     require(window.windowIcon().pixmap(32).save(output + "/tray-icon.png"), "tray icon preview");
     auto *busyPage = new QWidget(&window);
-    busyPage->setProperty("sessionBusyTest", true);
-    require(window.hasActiveTasks(), "busy pages block environment switching even between requests");
-    busyPage->setProperty("sessionBusyTest", false);
-    require(!window.hasActiveTasks(), "idle workspace permits switching");
     int switchRequests = 0;
     QObject::connect(&window, &QtWidgetsApplication1::switchEnvironmentRequested, [&]() { ++switchRequests; });
-    window.findChild<QAction*>("actionSwitchEnvironment")->trigger();
+    auto *switchAction = window.findChild<QAction*>("actionSwitchEnvironment");
+    busyPage->setProperty("sessionBusyTest", true);
+    require(window.hasActiveTasks(), "busy pages block environment switching even between requests");
+    QTimer::singleShot(0, &window, []() {
+        if (auto *box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) box->reject();
+    });
+    switchAction->trigger();
+    require(!switchRequests && window.statusBar()->isVisible() && !window.statusBar()->currentMessage().isEmpty(),
+        "busy workspace explains blocked switching inline");
+    busyPage->setProperty("sessionBusyTest", false);
+    require(!window.hasActiveTasks(), "idle workspace permits switching");
+    switchAction->trigger();
     require(switchRequests == 1, "environment menu dispatches switch");
+    const auto originalTip = tray->toolTip();
+    window.setEnvironmentSwitching(true);
+    auto *cancel = window.findChild<QPushButton*>("cancelEnvironmentSwitch");
+    require(!window.centralWidget()->isEnabled() && cancel->isVisible() && cancel->isEnabled()
+        && window.statusBar()->currentMessage().contains(switchAction->text()), "switch progress and cancel remain usable");
+    switchAction->trigger();
+    require(switchRequests == 1, "no duplicate switch");
+    QObject::connect(&window, &QtWidgetsApplication1::cancelEnvironmentSwitch, [&]() { window.setEnvironmentSwitching(false); });
+    cancel->click();
+    require(window.centralWidget()->isEnabled() && !window.statusBar()->isVisible() && originalTip == tray->toolTip(),
+        "cancel restores the workspace and tray status");
     if (QSystemTrayIcon::isSystemTrayAvailable()) {
         window.close();
         settle();

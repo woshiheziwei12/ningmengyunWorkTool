@@ -1,5 +1,9 @@
 #include "DiagnosticDownloadWidget.h"
 #include "Common/DiagnosticDownloads.h"
+#include "Common/WecomBrowser.h"
+#include "Common/WecomDataOperation.h"
+#include <QSemaphore>
+#include <QElapsedTimer>
 #include <QComboBox>
 #include <QApplication>
 #include <QCheckBox>
@@ -47,7 +51,7 @@ DiagnosticDownloadWidget::DiagnosticDownloadWidget(QWidget *parent) : QWidget(pa
     search->addWidget(id,1);
     search->addWidget(download);
     details->addLayout(search);
-    auto *hint = new QLabel(QStringLiteral("优先用截图包名精确下载。按编号可获取企微资料，并按手机号查登记前 24 小时的手动包。多包时需选择。"));
+    auto *hint = new QLabel(QStringLiteral("按编号自动使用「在线读写」保存的个人企微会话读取工单并下载附件。按包名下载仅需遥测登录。"));
     hint->setWordWrap(true);
     details->addWidget(hint);
     m_result = new QPlainTextEdit;
@@ -356,16 +360,71 @@ void DiagnosticDownloadWidget::reportBatch(const QJsonObject &data)
     m_status->setText(QStringLiteral("下载完成，成功 %1 个，失败 %2 个。").arg(files.size()).arg(errors.size()));
 }
 
+// WebView2 stays on the GUI thread. Only the diagnostics worker waits for it.
+// The peer shares the document profile without navigating the user's open page.
+namespace {
+QJsonObject runPersonalRequest(QPointer<WecomBrowser> peer, const QJsonObject &request)
+{
+    struct Pending {
+        QSemaphore ready;
+        QElapsedTimer elapsed;
+        QJsonObject response;
+    };
+    const auto pending = std::make_shared<Pending>();
+    pending->elapsed.start();
+    QMetaObject::invokeMethod(qApp,[pending,peer,request] {
+        if (pending->elapsed.hasExpired(9000)) {
+            pending->response = {{"ok",false},{"code","wecom_timeout"},{"message",QStringLiteral("工作台忙，请稍后重试。")}};
+            pending->ready.release();
+            return;
+        }
+        auto finish = [pending](const QJsonObject &result) {
+            pending->response = result;
+            pending->ready.release();
+        };
+        if (!peer || !peer->hasSavedSession()) {
+            finish({{"ok",false},{"code","login_required"},
+                    {"message",QStringLiteral("请在工作台「在线读写」扫码登录并保存个人会话。")}});
+        } else if (request["action"]=="downloadAttachment") {
+            // This action is constructed by downloadInBrowser only, never forwarded from the pipe.
+            peer->downloadAttachment(QUrl(request["address"].toString(), QUrl::StrictMode),
+                request["name"].toString(),request["temporaryPath"].toString(),
+                request["expected"].toVariant().toLongLong(),finish);
+        } else if (request["action"]!="schema" && request["action"]!="read") {
+            finish({{"ok",false},{"code","invalid_request"},{"message",QStringLiteral("工单只支持读取。")}});
+        } else {
+            WecomData::run(peer,request,finish);
+        }
+    },Qt::QueuedConnection);
+    // Include the possible GUI queue delay and allow the browser to cancel before staging is removed.
+    const int timeoutMs = request["action"]=="downloadAttachment" ? DiagnosticDownloads::FileTimeoutMs + 15000 : 80000;
+    if (!pending->ready.tryAcquire(1,timeoutMs))
+        return {{"ok",false},{"code","wecom_timeout"},{"message",QStringLiteral("等待个人企微会话超时，请检查登录状态。")}};
+    return pending->response;
+}
+}
+
 void DiagnosticDownloadWidget::dispatch(const QJsonObject &request, LocalToolServer::Reply reply)
 {
     QPointer<DiagnosticDownloadWidget> page(this);
-    run([request,page] {
+    QPointer<WecomBrowser> peer;
+    const bool needsDocument = request["action"]=="issue" ||
+        (request["action"]=="manual" && request.contains("number"));
+    if (needsDocument && !property("sessionBusyDiagnostics").toBool() && createDocumentPeer) {
+        peer = createDocumentPeer();
+    }
+    run([request,page,peer] {
+        DiagnosticDownloads::PersonalRequest personal;
+        if (peer) personal = [peer](const QJsonObject &operation) { return runPersonalRequest(peer,operation); };
         return DiagnosticDownloads::execute(request,[page](int current,int total) {
             QMetaObject::invokeMethod(qApp,[page,current,total] {
                 if (page) page->m_status->setText(QStringLiteral("正在下载第 %1 / %2 个排查包…").arg(current).arg(total));
             },Qt::QueuedConnection);
-        });
-    }, std::move(reply));
+        },personal);
+    }, [peer,reply](const QJsonObject &result) {
+        if (peer) peer->deleteLater();
+        if (reply) reply(result);
+    });
 }
 
 void DiagnosticDownloadWidget::run(std::function<QJsonObject()> job, LocalToolServer::Reply reply)

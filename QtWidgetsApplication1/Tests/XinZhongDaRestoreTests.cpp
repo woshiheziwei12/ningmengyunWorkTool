@@ -74,6 +74,29 @@ static void fixture(const QString& dir, int year, const QString& name = {}, bool
         save(dir + "/z_pz12.tx_", literalLzw((row.join('\t') + "\r\n").toUtf8()));
     }
 }
+static QByteArray xzdRow(int width, const QMap<int, QString>& cells)
+{
+    QStringList row;
+    for (int position = 1; position <= width; ++position)
+        row.append(cells.value(position));
+    return (row.join('\t') + "\r\n").toUtf8();
+}
+
+static void departmentFixture(const QString& path)
+{
+    fixture(path, 2025);
+    save(path + "/km.tx_", literalLzw(xzdRow(15, {{1,"1001"}, {2,"cash"}, {4,"5"}, {5,"1"}, {7,"1"}, {8,"0"}})));
+    save(path + "/z_pz01.tx_", literalLzw(xzdRow(48, {{1,"7"}, {2,"1"}, {3,"2025/1/9 00:00:00"},
+        {4,"5"}, {5,"0001"}, {8,"1001"}, {9,"100.25"}, {12,"maker"}, {13,"0"}, {28,"0"}, {15,"0"},
+        {18,"A"}, {22,"001"}, {25,"0002"}})));
+    save(path + "/z_dwwl.tx_", literalLzw(
+        xzdRow(27, {{1,"1"}, {2,"0"}, {8,"1001"}, {9,"80.25"}, {15,"A"}, {16,"001"}, {20,"0002"}})
+        + xzdRow(27, {{1,"2"}, {2,"0"}, {8,"1001"}, {9,"20"}, {15,"A"}, {16,"001"}, {20,"0003"}})));
+    save(path + "/bmhz.tx_", literalLzw(
+        xzdRow(57, {{50,"0002"}, {51,"1001"}, {52,"1"}, {53,"80.25"}})
+        + xzdRow(57, {{50,"0003"}, {51,"1001"}, {52,"1"}, {53,"20"}})));
+}
+
 static bool sql(QSqlDatabase& db, const QString& text)
 {
     QSqlQuery q(db);
@@ -175,12 +198,78 @@ private slots:
         QVERIFY(!changed.success);
         QVERIFY(changed.error.contains(QString::fromUtf8(u8"已改变")));
     }
+    void departmentLayout()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        fixture(dir.path() + "/old", 2024, {}, true);
+        const QString path = dir.path() + "/new";
+        departmentFixture(path);
+        QString error;
+        const auto list = XinZhongDaBackupRestorer::discover(dir.path(), &error);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(list.size(), 2);
+        QCOMPARE(list.first().subjectColumns, 9);
+        QCOMPARE(list.last().subjectColumns, 15);
+        QCOMPARE(list.last().departmentBalanceRows, 2);
+        QCOMPARE(list.last().lastVoucherDate, QString("2025-01-09 00:00:00"));
+        QCOMPARE(list.last().voucherRows, qint64(1));
+        QCOMPARE(list.last().approvedVoucherRows, qint64(0));
+        save(path + "/z_pz01.tx_", literalLzw(xzdRow(48, {{3,"2025/2/1 00:00:00"}})));
+        QVERIFY(!XinZhongDaBackupRestorer::analyze(path).success);
+        save(path + "/z_pz01.tx_", literalLzw(xzdRow(39, {{3,"2025-01-09 00:00:00"}})));
+        QVERIFY(!XinZhongDaBackupRestorer::analyze(path).success);
+        departmentFixture(path);
+        save(path + "/bmhz.tx_", literalLzw(xzdRow(56, {{53,"10"}})));
+        QVERIFY(!XinZhongDaBackupRestorer::analyze(path).success);
+        save(path + "/bmhz.tx_", literalLzw(xzdRow(57, {{53,"invalid"}})));
+        QVERIFY(!XinZhongDaBackupRestorer::analyze(path).success);
+        departmentFixture(path);
+        save(path + "/z_dwwl.tx_", literalLzw(xzdRow(26, {{9,"10"}})));
+        QVERIFY(!XinZhongDaBackupRestorer::analyze(path).success);
+    }
+    void departmentSqlMapping()
+    {
+        const auto server = qEnvironmentVariable("XZD_TEST_SERVER");
+        if (server.isEmpty())
+            QSKIP("Set XZD_TEST_SERVER for isolated mapping verification");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        departmentFixture(dir.path());
+        const auto analysis = XinZhongDaBackupRestorer::analyze(dir.path());
+        QVERIFY2(analysis.success, qPrintable(analysis.error));
+        T3SqlConnection options;
+        options.server = server;
+        const QString code = "T" + QUuid::createUuid().toString(QUuid::Id128).left(9);
+        const QString control = "XzdTest_" + code;
+        const QString db = XinZhongDaBackupRestorer::targetDatabase(code, 2025);
+        TestDatabases cleanup;
+        cleanup.db.setDatabaseName(T3BackupRestorer::connectionString(options));
+        QVERIFY2(cleanup.db.open(), qPrintable(cleanup.db.lastError().text()));
+        cleanup.names = QStringList { db, control };
+        const auto restored = XinZhongDaBackupRestorer::restore(options, analysis, code, {}, {}, control);
+        QVERIFY2(restored.success, qPrintable(restored.error));
+        QVERIFY(sql(cleanup.db, "USE " + T3BackupRestorer::quoteIdentifier(db)));
+        QSqlQuery query(cleanup.db);
+        QVERIFY2(query.exec("SELECT COUNT(*) FROM km k JOIN z_dwwl d ON d.kmdm=k.kmdm "
+            "JOIN bmhz b ON b.kmdm=k.kmdm AND b.bmdm=d.bmry "
+            "WHERE k.bm=1 AND d.dqh='A' AND d.dwdm='001' AND d.bmry IN ('0002','0003') "
+            "AND d.j=b.ncye AND b.jhd='1'"), qPrintable(query.lastError().text()));
+        QVERIFY(query.next());
+        QCOMPARE(query.value(0).toInt(), 2);
+        query.finish();
+        QVERIFY2(query.exec("SELECT COUNT(*) FROM (SELECT * FROM z_pz01 UNION ALL SELECT * FROM z_pz02) p "
+            "WHERE p.bmry='0002' AND p.shbz=0 AND p.jzbz=1 AND p.id2=7 AND p.zdy='maker' "
+            "AND p.pzrq='20250109'"), qPrintable(query.lastError().text()));
+        QVERIFY(query.next());
+        QCOMPARE(query.value(0).toInt(), 1);
+    }
     void uiRead()
     {
         QTemporaryDir dir;
         fixture(dir.path() + "/2023/01", 2023);
         fixture(dir.path() + "/2023/12", 2023, {}, true);
-        fixture(dir.path() + "/2024/01", 2024);
+        departmentFixture(dir.path() + "/2025/01");
         XinZhongDaRestoreWidget page;
         auto* source = page.findChild<QLineEdit*>("xzdSource");
         auto* button = page.findChild<QPushButton*>("xzdAnalyze");
@@ -195,6 +284,9 @@ private slots:
         auto* combo = qobject_cast<QComboBox*>(years->cellWidget(0, 2));
         QCOMPARE(combo->count(), 2);
         QVERIFY(combo->currentText().startsWith("12"));
+        auto* current = qobject_cast<QComboBox*>(years->cellWidget(1, 2));
+        QVERIFY(current);
+        QVERIFY(current->itemData(0, Qt::ToolTipRole).toString().contains(QString::fromUtf8(u8"部门余额 2 行")));
         source->setText("changed");
         QCOMPARE(years->rowCount(), 0);
         QVERIFY(!page.findChild<QPushButton*>("xzdRestore")->isEnabled());
@@ -210,8 +302,11 @@ private slots:
             QVERIFY2(error.isEmpty(), qPrintable(error));
             QVERIFY(!catalog.isEmpty());
             QSet<int> years;
-            for (const auto& c : catalog)
+            for (const auto& c : catalog) {
                 years.insert(c.year);
+                qInfo() << "Year" << c.year << "subject columns" << c.subjectColumns
+                        << "voucher rows" << c.voucherRows << "department balances" << c.departmentBalanceRows;
+            }
             qInfo().noquote() << path << "snapshots" << catalog.size() << "years" << years.size();
         }
     }

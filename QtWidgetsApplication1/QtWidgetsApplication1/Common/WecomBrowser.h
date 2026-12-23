@@ -29,6 +29,10 @@ public:
     WecomBrowser *createVerificationBrowser();
     void setDataRendering(bool enabled);
     virtual void get(const QUrl &url, Reply reply);
+    // On the dedicated diagnostics peer only. WebView2 owns the redirect and cookie policy.
+    using DownloadReply = std::function<void(const QJsonObject &)>;
+    void downloadAttachment(const QUrl &url, const QString &name, const QString &temporaryPath,
+                            qint64 expected, DownloadReply reply);
     virtual void cancelRequests();
     virtual void stop();
     virtual bool hasSavedSession() const;

@@ -6,6 +6,9 @@
 #include <QUrlQuery>
 #include "Common/subjectbalanceimport.h"
 #include "Common/globaldata.h"
+#include "Common/CloudCommands.h"
+#include "Common/importpackagehistory.h"
+#include <QLocalSocket>
 #include "Common/importerhostselector.h"
 #include "subjectbalanceimportwidget.h"
 #include "Common/subjectbalancefiles.h"
@@ -46,6 +49,8 @@ public:
     QList<QByteArray> requests;
     std::function<QByteArray(const QByteArray&)> response;
     int httpStatus = 200;
+    int delayMs = 0;
+    int pending = 0, peakPending = 0;
     QByteArray responseHeaders;
     FakeServer() {
         connect(this, &QTcpServer::newConnection, this, [this]() {
@@ -65,9 +70,16 @@ public:
                     requests.append(data);
                     if (!response) return;
                     const QByteArray body = response(data);
-                    socket->write("HTTP/1.1 " + QByteArray::number(httpStatus) + " Test\r\n" + responseHeaders + "Content-Type: application/json\r\nContent-Length: "
-                        + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
-                    socket->disconnectFromHost();
+                    const QByteArray packet = "HTTP/1.1 " + QByteArray::number(httpStatus) + " Test\r\n" + responseHeaders + "Content-Type: application/json\r\nContent-Length: "
+                        + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    peakPending = qMax(peakPending, ++pending);
+                    const auto sendResponse = [this, socket, packet]() {
+                        --pending;
+                        socket->write(packet);
+                        socket->disconnectFromHost();
+                    };
+                    if (delayMs) QTimer::singleShot(delayMs, socket, sendResponse);
+                    else sendResponse();
                 });
             }
         });
@@ -110,6 +122,136 @@ private slots:
         qputenv("LOCALAPPDATA", m_temp.path().toUtf8());
         QStandardPaths::setTestModeEnabled(true);
         lemoncofighelper::SetHttpEnvironment("Local");
+    }
+
+    void cloudPipeCommands() {
+        FakeServer server;
+        const auto config = m_temp.filePath("cloud.json");
+        QFile file(config);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(QJsonDocument(QJsonObject{{"wbgatePlanUrl",server.host()+"/plans"},
+            {"jproApiHost",server.host()},{"proImporterApiHost",server.host()}}).toJson());
+        file.close();
+        struct Cleanup {
+            QByteArray old = qgetenv("LEMON_HTTP_CONFIG_FILE");
+            ~Cleanup() {
+                qputenv("LEMON_HTTP_CONFIG_FILE",old);
+                lemoncofighelper::SetHttpEnvironment("Local");
+            }
+        } cleanup;
+        qputenv("LEMON_HTTP_CONFIG_FILE",config.toLocal8Bit());
+        lemoncofighelper::SetHttpEnvironment("Dev2");
+        QCOMPARE(lemoncofighelper::JproApiHost(),server.host());
+        QCOMPARE(primaryProfessionalImporterHost(),server.host());
+        bool changed = false, running = false, badDownload = false;
+        QList<int> removed;
+        QByteArray upload;
+        server.response = [&](const QByteArray &request) -> QByteArray {
+            const auto path = request.split(' ').value(1);
+            if (path == "/plans") return R"({"data":{"data":[{"productType":"acc","isValid":true,"id":45,"administrator":123,"lastAccountSet":{"appAsid":"abc"}}]}})";
+            if (path.contains("TopInfoV2")) return changed
+                ? R"({"state":1000,"data":{"accountList":[{"asid":1,"appAsId":"abc","asname":"same"}]}})"
+                : R"({"state":1000,"data":{"accountList":[{"asid":1,"appAsId":"abc","asname":"same"},{"asid":"2","appAsId":"123","asname":"same"}]}})";
+            if (path.contains("DropAccountSet")) {
+                removed << QUrlQuery(QUrl(QString::fromUtf8(path))).queryItemValue("asId").toInt();
+                return R"({"state":1000,"data":true})";
+            }
+            if (path.contains("ProcessBackup")) return R"({"state":1000,"data":{"fileName":"demo.zip"}})";
+            if (path.contains("GetFileRecord")) return R"({"state":1000,"data":{"progress":100}})";
+            if (path.contains("DownloadFile")) return badDownload ? "<html>login</html>" : "PK-test-data";
+            if (path.contains("GetSoftwareFileRequirements")) return requirementsBody();
+            if (path.contains("ImportAsFromClientBatch")) {
+                upload = request;
+                return QJsonDocument(QJsonObject{{"Code",0},{"Data",taskId}}).toJson();
+            }
+            if (path.contains("GetImportInfoById")) return resultBody(running ? 0 : 1);
+            return "{}";
+        };
+        GlobalData user;
+        user.m_bLogin = true;
+        user.m_nUserId = 123;
+        user.m_nServiceId = 45;
+        user.m_strSN = QUuid::createUuid().toString();
+        user.m_strNingMengCookie = "private-cookie";
+        user.m_userToken.m_strAccessToken = "private-token";
+        CloudCommands cloud(&user, [](const QJsonObject &req, LocalToolServer::Reply reply) {
+            reply(LocalToolServer::success({{"importId",req.value("importId")},{"status","succeeded"},
+                {"result",QJsonObject{{"AsId",1}}}}));
+        },this);
+        LocalToolServer pipe([&](const QJsonObject &req, LocalToolServer::Reply reply) {
+            cloud.handle(req,reply);
+        },5000,{});
+        const auto name = "CloudTest." + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        QVERIFY(pipe.start(name,m_temp.path()));
+        auto call = [&](QJsonObject request) {
+            request["protocolVersion"] = LocalToolEndpoint::ProtocolVersion;
+            QLocalSocket socket;
+            QEventLoop loop;
+            connect(&socket,&QLocalSocket::disconnected,&loop,&QEventLoop::quit);
+            QTimer::singleShot(6500,&loop,&QEventLoop::quit);
+            socket.connectToServer(name);
+            if (!socket.waitForConnected(1000)) return QJsonObject{};
+            socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact)+"\n");
+            loop.exec();
+            const auto bytes = socket.readAll();
+            if (bytes.contains("private-cookie") || bytes.contains("private-token")) return QJsonObject{};
+            const auto result = QJsonDocument::fromJson(bytes).object();
+            return result.value(result.value("ok").toBool() ? "data" : "error").toObject();
+        };
+        const QJsonObject all{{"action","delete"},{"scope","all"}};
+        const QJsonObject last{{"action","delete"},{"scope","last"}};
+        QCOMPARE(call({{"action","delete"}}).value("code").toString(),QString("invalid_request"));
+        QCOMPARE(call({{"action","list"},{"environment","Pro"}}).value("code").toString(),QString("environment_mismatch"));
+        QVERIFY(server.requests.isEmpty());
+        auto preview = call(all);
+        QCOMPARE(preview.value("count").toInt(),2);
+        QVERIFY(removed.isEmpty());
+        changed = true;
+        QCOMPARE(call({{"action","delete"},{"confirm",preview.value("confirm")}}).value("code").toString(),QString("selection_changed"));
+        changed = false;
+        QVERIFY(removed.isEmpty());
+        auto backup = call({{"action","backup"},{"scope","all"},{"out",m_temp.path()}});
+        QCOMPARE(backup.value("success").toInt(),2);
+        for (const auto &item : backup.value("items").toArray()) {
+            QFile saved(item.toObject().value("localFilePath").toString());
+            QVERIFY(saved.open(QIODevice::ReadOnly));
+            QCOMPARE(saved.readAll(),QByteArray("PK-test-data"));
+        }
+        badDownload = true;
+        const auto invalidBackup = call({{"action","backup"},{"scope","one"},{"asId",1},{"out",m_temp.path()}});
+        QCOMPARE(invalidBackup.value("code").toString(),QString("backup_failed"));
+        QCOMPARE(QDir(m_temp.path()).entryList({"demo*.zip"},QDir::Files).size(),2);
+        QVERIFY(!call({{"action","catalog"}}).value("items").toArray().isEmpty());
+        const QJsonObject form{{"software",99999},{"accountName","same"},{"startMonth","2026-01"},
+            {"accountingStandard",1},{"taxType",2},{"files",QJsonObject{{"trialbalance",sample()}}}};
+        auto badMonth = form;
+        badMonth["startMonth"] = "2026-01-03";
+        QCOMPARE(call({{"action","upload"},{"input",badMonth}}).value("code").toString(),QString("invalid_request"));
+        QVERIFY(upload.isEmpty());
+        auto accepted = call({{"action","upload"},{"input",form}});
+        QCOMPARE(accepted.value("importId").toString(),taskId);
+        QVERIFY(upload.contains("ORIGINAL-SAMPLE-BYTES"));
+        running = true;
+        QCOMPARE(call(last).value("code").toString(),QString("import_not_ready"));
+        running = false;
+        QCOMPARE(call({{"action","status"},{"importId",taskId}}).value("status").toString(),QString("succeeded"));
+        preview = call(last);
+        QCOMPARE(preview.value("count").toInt(),1);
+        const QJsonObject confirm{{"action","delete"},{"confirm",preview.value("confirm")}};
+        user.m_nServiceId++;
+        QCOMPARE(call(confirm).value("code").toString(),QString("invalid_confirmation"));
+        user.m_nServiceId--;
+        QCOMPARE(call(confirm).value("success").toInt(),1);
+        QCOMPARE(removed,QList<int>{2});
+        QCOMPARE(call(confirm).value("code").toString(),QString("invalid_confirmation"));
+        QTest::qWait(20);
+        QVERIFY(ImportPackageHistory::recordSuccessfulUpload("sample.zip","zip-task",45,server.host(),"Dev2",123));
+        preview = call(last);
+        QCOMPARE(preview.value("items").toArray().size(),1);
+        QCOMPARE(preview.value("items").toArray().first().toObject().value("asId").toInt(),1);
+        preview = call(all);
+        QCOMPARE(call({{"action","delete"},{"confirm",preview.value("confirm")}}).value("success").toInt(),2);
+        QCOMPARE(removed,(QList<int>{2,1,2}));
     }
 
     void catalogAndValidation() {
@@ -994,6 +1136,109 @@ private slots:
             QVERIFY(global.m_strNingMengCookie.isEmpty());
             QVERIFY(global.m_userToken.m_strAccessToken.isEmpty());
         }
+    }
+
+    void savedEnvironmentSwitch_data() {
+        QTest::addColumn<int>("jwtDelay");
+        QTest::addColumn<int>("menuDelay");
+        QTest::newRow("equal") << 150 << 150;
+        QTest::newRow("menu-first") << 150 << 20;
+        QTest::newRow("jwt-first") << 20 << 150;
+        QTest::newRow("jwt-failure") << -1 << 150;
+        QTest::newRow("cancel") << 300 << 300;
+    }
+
+    void savedEnvironmentSwitch() {
+        QFETCH(int, jwtDelay);
+        QFETCH(int, menuDelay);
+        FakeServer server;
+        QTemporaryDir credentials;
+        QVERIFY(credentials.isValid());
+        const QString path = QCoreApplication::applicationDirPath() + "/Resource/http/Dev2/Account.json";
+        QVERIFY(!QFileInfo::exists(path));
+        struct Cleanup {
+            QString path, environment;
+            ~Cleanup() { QFile::remove(path); lemoncofighelper::SetHttpEnvironment(environment); }
+        } cleanup{path, lemoncofighelper::CurrentHttpEnvironment()};
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile config(path); QVERIFY(config.open(QIODevice::WriteOnly));
+        config.write(QJsonDocument(QJsonObject{{"signInUrl", server.host() + "/token"}, {"authHost", server.host()},
+            {"wbgateMenuUrl", server.host() + "/menu"}}).toJson());
+        config.close();
+        lemoncofighelper::SetHttpEnvironment("Dev2");
+        {
+            GlobalData blank;
+            StartUpWindow manual(&blank, nullptr, credentials.path());
+            manual.prepareEnvironmentSwitch();
+            QVERIFY(manual.isVisible());
+            QVERIFY(!manual.findChild<QComboBox*>("loginEnvironment")->isEnabled());
+            manual.reject();
+            QVERIFY(server.requests.isEmpty());
+        }
+        QFile saved(credentials.filePath("LemonApp.Dev2.dat"));
+        QVERIFY(saved.open(QIODevice::WriteOnly));
+        saved.write(R"({"re":1,"u":"13000000002","p":"fixture-password"})");
+        saved.close();
+        GlobalData data;
+        QScopedPointer<StartUpWindow> target(new StartUpWindow(&data, nullptr, credentials.path()));
+        bool visible = false;
+        server.delayMs = 150;
+        server.response = [&](const QByteArray &request) {
+            visible |= target && target->isVisible();
+            server.httpStatus = 200;
+            server.responseHeaders.clear();
+            if (request.startsWith("POST /token")) return QByteArray(R"({"access_token":"fixture-cookie","expires_in":86400})");
+            if (request.startsWith("POST /v2/api/jwt")) {
+                server.delayMs = qMax(20, jwtDelay);
+                if (jwtDelay < 0) return QByteArray("{}");
+                return QByteArray(R"({"success":true,"token":"header.eyJzdWIiOiIxMjMifQ.signature"})");
+            }
+            if (request.startsWith("GET /menu")) {
+                server.delayMs = menuDelay;
+                server.httpStatus = 302;
+                server.responseHeaders = "Location: /Settings?serviceID=45\r\n";
+            }
+            return QByteArray("{}");
+        };
+        QElapsedTimer elapsed;
+        elapsed.start();
+        QSignalSpy finished(target.data(), &QDialog::finished);
+        target->prepareEnvironmentSwitch();
+        QVERIFY(!target->isVisible());
+        if (QTest::currentDataTag() == QByteArray("cancel")) {
+            QTRY_COMPARE(server.requests.size(), 3);
+            QCOMPARE(server.pending, 2);
+            target->reject();
+            QCOMPARE(finished.takeFirst().first().toInt(), int(QDialog::Rejected));
+            target.reset();
+            lemoncofighelper::SetHttpEnvironment("Pro");
+            QTest::qWait(menuDelay + 50);
+            QVERIFY(!data.m_bLogin);
+            QVERIFY(data.m_strNingMengCookie.isEmpty());
+            QCOMPARE(data.m_nServiceId, 0);
+            QCOMPARE(lemoncofighelper::CurrentHttpEnvironment(), QString("Pro"));
+            return;
+        }
+        if (jwtDelay < 0) {
+            QTRY_VERIFY(target->isVisible());
+            QVERIFY(!target->findChild<QLabel*>("labelPwdError")->text().isEmpty());
+            QTest::qWait(menuDelay);
+            QVERIFY(!data.m_bLogin);
+            QVERIFY(data.m_strNingMengCookie.isEmpty());
+            QVERIFY(finished.isEmpty());
+            target->reject();
+            QCOMPARE(finished.takeFirst().first().toInt(), int(QDialog::Rejected));
+            return;
+        }
+        QVERIFY(finished.wait(3000));
+        QCOMPARE(finished.count(), 1);
+        QCOMPARE(finished.first().first().toInt(), int(QDialog::Accepted));
+        qInfo() << "switch ms" << elapsed.elapsed() << "login visible" << visible << "peak requests" << server.peakPending;
+        QVERIFY(data.m_bLogin);
+        QCOMPARE(data.m_nServiceId, 45);
+        QCOMPARE(data.m_nUserId, 123);
+        QVERIFY(!visible);
+        QCOMPARE(server.peakPending, 2);
     }
 
     void loginRequestsStayInSelectedEnvironment() {

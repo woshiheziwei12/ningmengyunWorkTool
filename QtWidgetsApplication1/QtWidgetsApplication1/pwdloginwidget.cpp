@@ -69,8 +69,27 @@ PwdLoginWidget::PwdLoginWidget(GlobalData *globalData, QWidget *parent, const QS
 
 PwdLoginWidget::~PwdLoginWidget()
 {
-    if (m_reply) { m_reply->disconnect(this); m_reply->abort(); m_reply->deleteLater(); }
+    abortReplies();
     delete ui;
+}
+
+void PwdLoginWidget::abortReplies()
+{
+    ++m_loginSerial;
+    for (const auto &reply : m_replies) {
+        if (!reply) continue;
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+    m_replies.clear();
+}
+
+void PwdLoginWidget::loginWithSavedPassword()
+{
+    if (m_busy || !hasSavedPassword()) return;
+    m_usingSavedLogin = true;
+    on_btnPwdLogin_clicked();
 }
 
 void PwdLoginWidget::on_btnForgetPwd_clicked()
@@ -183,7 +202,9 @@ void PwdLoginWidget::onLoginFinished(QNetworkReply *reply)
     }
 
     // get JWT token for Bearer auth
+    // Both endpoints use only the sign-in cookie. Keep manual login and renewal sequential.
     fetchJwtToken();
+    if (m_usingSavedLogin && m_busy) fetchServiceParams();
 }
 
 void PwdLoginWidget::fetchJwtToken()
@@ -281,7 +302,8 @@ void PwdLoginWidget::onJwtFinished(QNetworkReply *reply)
         }
     }
 
-    fetchServiceParams();
+    if (m_usingSavedLogin) finishServiceLookup();
+    else fetchServiceParams();
 }
 
 void PwdLoginWidget::fetchServiceParams()
@@ -342,25 +364,17 @@ void PwdLoginWidget::onFetchServiceParamsFinished(QNetworkReply *reply)
                 m_pendingSession.m_nServiceId = QString::fromUtf8(ck.value()).toInt();
         }
 
-        // A finance service can exist before its first account set is created.
-        const bool hasServiceParams = m_pendingSession.m_nServiceId > 0;
-        reply->deleteLater();
-
-        if (!hasServiceParams)
-        {
-            qDebug() << QStringLiteral("wbgate未返回有效serviceId，尝试从工作台套餐列表获取");
-            fetchPlanServiceParams();
-            return;
-        }
-
-        completeLogin();
     }
-    else
-    {
-        reply->deleteLater();
-        qDebug() << QStringLiteral("wbgate未返回302，尝试从工作台套餐列表获取, HTTP:") << reqCode;
-        fetchPlanServiceParams();
-    }
+    reply->deleteLater();
+    finishServiceLookup();
+}
+
+void PwdLoginWidget::finishServiceLookup()
+{
+    // The plan fallback needs the user ID from the JWT, even if the menu replied first.
+    if (!m_replies.isEmpty()) return;
+    if (m_pendingSession.m_nServiceId > 0) completeLogin();
+    else fetchPlanServiceParams();
 }
 
 void PwdLoginWidget::fetchPlanServiceParams()
@@ -553,13 +567,8 @@ void PwdLoginWidget::setEnvironment(const QString &environment)
     m_refreshing = false;
     m_expiresAt = QDateTime();
     m_nextRefreshAt = QDateTime();
-    ++m_loginSerial;
-    if (m_reply) {
-        m_reply->disconnect(this);
-        m_reply->abort();
-        m_reply->deleteLater();
-        m_reply.clear();
-    }
+    abortReplies();
+    m_usingSavedLogin = false;
     setLoginBusy(false);
     resetSession();
     m_environment = environment.compare("Pro", Qt::CaseInsensitive) == 0 ? "Pro" : "Dev2";
@@ -585,6 +594,8 @@ void PwdLoginWidget::setLoginBusy(bool busy)
 
 void PwdLoginWidget::failLogin(const QString &message)
 {
+    abortReplies();
+    m_usingSavedLogin = false;
     if (m_refreshing) {
         m_refreshing = false;
         setLoginBusy(false);
@@ -596,11 +607,12 @@ void PwdLoginWidget::failLogin(const QString &message)
     setLoginBusy(false);
     ui->labelPwdError->setText(message);
     ui->labelPwdError->show();
+    emit loginFailed();
 }
 
 void PwdLoginWidget::watchReply(QNetworkReply *reply, void (PwdLoginWidget::*handler)(QNetworkReply *))
 {
-    m_reply = reply;
+    m_replies.append(reply);
     const int serial = m_loginSerial;
     auto *timeout = new QTimer(reply);
     timeout->setSingleShot(true);
@@ -609,7 +621,7 @@ void PwdLoginWidget::watchReply(QNetworkReply *reply, void (PwdLoginWidget::*han
     connect(reply, &QNetworkReply::finished, this, [this, reply, timeout, serial, handler]() {
         timeout->stop();
         if (serial != m_loginSerial) { reply->deleteLater(); return; }
-        m_reply.clear();
+        m_replies.removeOne(reply);
         (this->*handler)(reply);
     });
 }
@@ -666,8 +678,9 @@ void PwdLoginWidget::completeLogin()
     if (!m_refreshing) {
         m_pGlobalData->m_nServiceId = m_pendingSession.m_nServiceId;
         m_pGlobalData->m_strAppAsId = m_pendingSession.m_strAppAsId;
-        m_credentialSaveWarning = saveCredentials();
+        if (!m_usingSavedLogin) m_credentialSaveWarning = saveCredentials();
     }
+    m_usingSavedLogin = false;
     m_pGlobalData->m_bLogin = true;
     m_expiresAt = m_pendingExpiresAt;
     m_nextRefreshAt = QDateTime();

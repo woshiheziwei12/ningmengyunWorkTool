@@ -7,12 +7,15 @@ using System.Linq;
 using System.Security.Principal;
 using System.Text;
 using System.Windows.Forms;
+using System.Threading.Tasks;
 
 namespace LemonCapture
 {
     internal sealed class MainWindow : Form
     {
         static readonly Color Navy=Color.FromArgb(23,42,66), Teal=Color.FromArgb(0,119,109);
+        static readonly Color Blue=Color.FromArgb(43,99,155);
+        static readonly Color DisabledText=Color.FromArgb(64,83,104);
         readonly Label title=new Label(), state=new Label(), foot=new Label();
         readonly TextBox search=new TextBox();
         readonly Button pick=new Button(), stop=new Button(), import=new Button();
@@ -60,8 +63,22 @@ namespace LemonCapture
             b.Text=label; b.FlatStyle=FlatStyle.Flat; b.FlatAppearance.BorderSize=0;
             b.BackColor=color; b.ForeColor=Color.White; b.Cursor=Cursors.Hand;
             b.Size=new Size(102,34); b.Margin=new Padding(0,0,9,0);
+            b.Paint+=PaintDisabledButton;
             b.Click+=action;
             return b;
+        }
+        static void PaintDisabledButton(object sender,PaintEventArgs e)
+        {
+            var button=(Button)sender;
+            if(button.Enabled) return;
+            // Flat buttons otherwise draw system gray text over the active background.
+            var bounds=button.ClientRectangle;
+            e.Graphics.Clear(Color.FromArgb(224,232,241));
+            ControlPaint.DrawBorder(e.Graphics,bounds,Color.FromArgb(157,175,194),ButtonBorderStyle.Solid);
+            bounds.X+=button.Padding.Left;
+            bounds.Width-=button.Padding.Horizontal;
+            TextRenderer.DrawText(e.Graphics,button.Text,button.Font,bounds,DisabledText,
+                TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine);
         }
         internal MainWindow(Action<int> startTarget=null,DesktopLink link=null)
         {
@@ -74,6 +91,7 @@ namespace LemonCapture
             if(desktop!=null) {
                 Text+="   ·   工作助手已授权";
                 desktop.RestoreRequested+=RestoreWindow;
+                desktop.ExportFilteredRequested+=ExportFiltered;
             }
             Text+="   ·   关闭窗口收起到托盘";
             Icon=idleIcon;
@@ -91,7 +109,8 @@ namespace LemonCapture
             MinimumSize=new Size(1000,600);
             StartPosition=FormStartPosition.CenterScreen;
             BackColor=Color.FromArgb(244,247,250); ForeColor=Navy;
-            var top=new Panel {Dock=DockStyle.Top,Height=96,BackColor=Navy};
+            // Establish the design width before WinForms computes right anchor distances.
+            var top=new Panel {Dock=DockStyle.Top,Width=ClientSize.Width,Height=96,BackColor=Navy};
             ActionButton("拖动选窗",Teal,null,pick);
             pick.Size=new Size(115,58); pick.Location=new Point(20,19);
             pick.Padding=new Padding(28,0,0,0); pick.Cursor=Cursors.Cross;
@@ -101,7 +120,7 @@ namespace LemonCapture
                 g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 float scale=pick.Height/58f;
                 g.ScaleTransform(scale,scale);
-                using(var pen=new Pen(Color.White,1.8f)) {
+                using(var pen=new Pen(pick.Enabled?Color.White:DisabledText,1.8f)) {
                     g.DrawEllipse(pen,15,19,20,20);g.DrawEllipse(pen,22,26,6,6);
                     g.DrawLine(pen,25,14,25,22);g.DrawLine(pen,25,36,25,44);
                     g.DrawLine(pen,10,29,18,29);g.DrawLine(pen,32,29,40,29);
@@ -120,8 +139,9 @@ namespace LemonCapture
                 l.AutoEllipsis=true; l.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
                 l.ForeColor=l==title?Color.White:Color.FromArgb(186,214,225);
             }
-            ActionButton("停止抓包",Color.FromArgb(177,64,68),(s,e)=>Stop(),stop);
-            stop.Location=new Point(946,31);stop.Anchor=AnchorStyles.Top|AnchorStyles.Right;stop.Enabled=false;
+            ActionButton("停止抓包",Color.FromArgb(196,48,56),(s,e)=>Stop(),stop);
+            stop.Location=new Point(top.ClientSize.Width-stop.Width-20,(top.Height-stop.Height)/2);
+            stop.Anchor=AnchorStyles.Top|AnchorStyles.Right;stop.Enabled=false;
             top.Controls.AddRange(new Control[]{pick,title,state,stop});
             var bar=new FlowLayoutPanel {Dock=DockStyle.Top,Height=62,Padding=new Padding(20,14,0,0),WrapContents=false};
             search.Width=180; search.Margin=new Padding(0,5,15,0);
@@ -129,10 +149,10 @@ namespace LemonCapture
             bar.Controls.AddRange(new Control[]{
                 new Label {Text="搜索",AutoSize=true,Margin=new Padding(0,7,8,0)},search,
                 ActionButton("导出筛选结果",Teal,Export),
-                ActionButton("导入 HAR",Navy,Import,import),
-                ActionButton("清空",Navy,(s,e)=>ClearRows()),
-                ActionButton("7 天历史",Navy,(s,e)=>OpenHistory()),
-                ActionButton("证书说明",Navy,(s,e)=>CertificateHelp())});
+                ActionButton("导入 HAR",Blue,Import,import),
+                ActionButton("清空",Blue,(s,e)=>ClearRows()),
+                ActionButton("7 天历史",Blue,(s,e)=>OpenHistory()),
+                ActionButton("证书说明",Blue,(s,e)=>CertificateHelp())});
             Shown+=(s,e)=>CheckOffer();
             var split=new SplitContainer {Dock=DockStyle.Fill,Orientation=Orientation.Horizontal,
                 Size=new Size(1000,500),SplitterDistance=245,Panel1MinSize=90,Panel2MinSize=110,SplitterWidth=8};
@@ -446,7 +466,7 @@ namespace LemonCapture
         void Add(Record r)
         {
             rows.Add(r);size+=r.Size;
-            while(rows.Count>3000 || size>8000000) {size-=rows[0].Size;rows.RemoveAt(0);evicted++;}
+            while(rows.Count>CaptureLimits.Records || size>CaptureLimits.RetainedCharacters) {size-=rows[0].Size;rows.RemoveAt(0);evicted++;}
         }
         void ClearRows()
         {
@@ -477,7 +497,7 @@ namespace LemonCapture
                 }
             } finally {grid.ResumeLayout();refreshing=false;}
             foot.Text="显示 "+grid.Rows.Count+" / "+rows.Count+" 条    ·    已淘汰 "+evicted+" 条    ·    "
-                +(request!=null?"AI 调试结束后自动保存脱敏记录":"手动导出会保留 7 天历史副本");
+                +(request!=null?"AI 调试结束后自动保存原始字段值":"手动导出会保留 7 天历史副本");
             ShowDetails();
         }
         void ShowDetails()
@@ -501,12 +521,36 @@ namespace LemonCapture
                     if(rows.Count!=0 && MessageBox.Show(this,"导入将替换当前列表，继续吗？","导入 HAR",MessageBoxButtons.OKCancel)!=DialogResult.OK)return;
                     ClearRows();search.Clear();foreach(var r in data) Add(r); RefreshRows();
                     targetName="HAR    ·    "+Path.GetFileName(dlg.FileName);lastState="离线查看    ·    未启动代理";UpdateStatus();
-                } catch(Exception) {MessageBox.Show(this,"请检查 HAR 是否有效，文件上限 24 MB，最多 3000 条记录。","导入失败");}
+                } catch(Exception) {MessageBox.Show(this,"请检查 HAR 是否有效，文件上限 256 MiB，最多 30000 条、约 8000 万字符。","导入失败");}
             }
+        }
+        Record[] FilteredRecords()
+        {
+            return grid.Rows.Cast<DataGridViewRow>().Select(row=>(Record)row.Tag).ToArray();
+        }
+        async void ExportFiltered(string ticket)
+        {
+            if(IsDisposed || exiting) return;
+            int count=-1;
+            string id="";
+            try {
+                // Freeze the same rows in the same order as the button, on the UI thread.
+                var records=FilteredRecords();
+                if(records.Length!=0) {
+                    var path=await Task.Run(()=>CaptureHistory.Save(CaptureHistory.Folder,CaptureHistory.Serialize(records)));
+                    id=Path.GetFileNameWithoutExtension(path).Substring("manual-".Length);
+                }
+                count=records.Length;
+                if(!IsDisposed) foot.Text=count==0?"当前没有可导出的记录。":"工作助手已导出 "+count+" 条筛选结果到 7 天历史。";
+            } catch(Exception) {
+                if(!IsDisposed) foot.Text="工作助手导出失败，请检查历史目录。";
+            }
+            try {await desktop.ReportExport(ticket,id,count);}
+            catch(Exception) {if(!IsDisposed) foot.Text="导出结果回传失败，请核对 7 天历史。";}
         }
         void Export(object sender,EventArgs e)
         {
-            var records=grid.Rows.Cast<DataGridViewRow>().Select(row=>(Record)row.Tag).ToArray();
+            var records=FilteredRecords();
             if(records.Length==0) { foot.Text="当前没有可导出的记录。";return; }
             using(var dlg=new SaveFileDialog {Filter="分析文件 (*.json)|*.json",FileName="LemonCapture-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".json"}) {
                 if(dlg.ShowDialog(this)!=DialogResult.OK)return;
@@ -541,7 +585,10 @@ namespace LemonCapture
         protected override void Dispose(bool disposing)
         {
             if(disposing) {
-                if(desktop!=null) desktop.RestoreRequested-=RestoreWindow;
+                if(desktop!=null) {
+                    desktop.RestoreRequested-=RestoreWindow;
+                    desktop.ExportFilteredRequested-=ExportFiltered;
+                }
                 pulse.Dispose();tray.Visible=false;tray.Dispose();trayMenu.Dispose();idleIcon.Dispose();activeIcon.Dispose();
                 mark.Dispose();session?.Dispose();archive?.Dispose();
             }

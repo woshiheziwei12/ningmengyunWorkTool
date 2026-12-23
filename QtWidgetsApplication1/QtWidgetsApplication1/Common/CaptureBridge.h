@@ -67,6 +67,33 @@ public:
         return {};
     }
 
+    void handle(const QJsonObject &request, LocalToolServer::Reply reply, quint32 peerPid)
+    {
+        if (request.value("action") != "export-filtered") {
+            reply(dispatch(request, peerPid));
+            return;
+        }
+        using Server = LocalToolServer;
+        if (request.value("protocolVersion").toInt() != 1 || request.size() != 2) {
+            reply(Server::error("invalid_request", QStringLiteral("导出当前筛选结果无需编号或路径。")));
+            return;
+        }
+        if (!helperAlive() && !QStandardPaths::isTestModeEnabled()) {
+            reply(Server::error("no_window", QStringLiteral("没有与工作助手配对的抓包窗口。")));
+            return;
+        }
+        if (m_filteredReply || m_state == "opening" || m_state == "starting") {
+            reply(Server::error("busy", QStringLiteral("正在切换抓包目标或导出筛选结果，请稍后重试。")));
+            return;
+        }
+        m_filteredReply = reply;
+        m_exportTicket = QUuid::createUuid().toString(QUuid::Id128);
+        QTimer::singleShot(60000, this, [this, ticket = m_exportTicket] {
+            if (m_exportTicket == ticket)
+                finishExport(LocalToolServer::error("export_timeout", QStringLiteral("窗口未及时确认，请核对历史记录和抓包工具版本。")));
+        });
+    }
+
     QJsonObject dispatch(const QJsonObject &request, quint32 peerPid)
     {
         using Server = LocalToolServer;
@@ -75,11 +102,29 @@ public:
         const QString action = request.value("action").toString();
         const QString id = request.value("id").toString();
         const bool alive = helperAlive();
-        if (action == "available" || action == "progress") {
+        if (action == "available" || action == "progress" || action == "filtered-result") {
             // Never trust a PID supplied in JSON. Only our live child may claim work.
             const DWORD expected = QStandardPaths::isTestModeEnabled() ? GetCurrentProcessId()
                 : (alive ? GetProcessId(m_helper) : 0);
             if (!expected || peerPid != expected) return invalid();
+        }
+        if (action == "filtered-result") {
+            if (!m_exportSent || !m_filteredReply || request.value("ticket").toString() != m_exportTicket)
+                return invalid();
+            const auto count = request.value("count").toInt(-1);
+            if (count == 0) {
+                finishExport(Server::error("empty_filter", QStringLiteral("当前筛选结果为空。")));
+            } else {
+                const auto root = folder();
+                const QFileInfo file(QDir(root).filePath("manual-" + id + ".json"));
+                if (count < 1 || count > 30000 || !validId(id) || root.isEmpty() ||
+                    file.isSymLink() || !file.isFile() || file.size() == 0)
+                    finishExport(Server::error("export_failed", QStringLiteral("无法保存筛选结果，请检查历史目录和可用空间。")));
+                else
+                    finishExport(Server::success({{"id",id},{"source","manual"},{"count",count},
+                        {"file",QDir::toNativeSeparators(file.absoluteFilePath())}}));
+            }
+            return Server::success({});
         }
         if (action == "available") {
             // The paired process polls only after releasing its last ticket.
@@ -114,7 +159,7 @@ public:
                 data["reused"] = true;
                 return Server::success(data);
             }
-            if (active() || m_launching || !m_owner->isEnabled() || QApplication::activeModalWidget())
+            if (active() || m_filteredReply || m_launching || !m_owner->isEnabled() || QApplication::activeModalWidget())
                 return Server::error("busy",QStringLiteral("已有调试请求或工作助手正在操作，请稍后重试。"));
             DWORD targetSession = 0, currentSession = 0;
             if (!ProcessIdToSessionId(DWORD(pid), &targetSession) ||
@@ -167,12 +212,27 @@ private:
         if (WaitForSingleObject(m_helper, 0) == WAIT_TIMEOUT) return true;
         CloseHandle(m_helper);
         m_helper = nullptr;
+        if (m_filteredReply)
+            finishExport(LocalToolServer::error("disconnected", QStringLiteral("抓包窗口已退出。")));
         m_restoreRequested = false;
         if (active()) m_state = "disconnected";
         return false;
     }
+    void finishExport(const QJsonObject &result)
+    {
+        auto reply = m_filteredReply;
+        m_filteredReply = {};
+        m_exportTicket.clear();
+        m_exportSent = false;
+        reply(result);
+    }
     QJsonObject helperReply(QJsonObject data)
     {
+        // Only available/progress replies to the verified helper carry a ticket.
+        if (m_filteredReply && !m_exportSent) {
+            data["exportFiltered"] = m_exportTicket;
+            m_exportSent = true;
+        }
         if (m_restoreRequested) {
             data["restore"] = true;
             m_restoreRequested = false;
@@ -260,6 +320,9 @@ private:
     bool m_stop=false;
     bool m_launching=false;
     bool m_restoreRequested=false;
+    LocalToolServer::Reply m_filteredReply;
+    QString m_exportTicket;
+    bool m_exportSent=false;
     quint64 m_birth=0;
     qint64 m_length=0;
 };

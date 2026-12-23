@@ -8,7 +8,6 @@
 #include <QtWidgets/QApplication>
 #include <QComboBox>
 #include <QEvent>
-#include <QMessageBox>
 #include <memory>
 #include <functional>
 
@@ -51,49 +50,54 @@ int main(int argc, char *argv[])
 
     app.setQuitOnLastWindowClosed(false);
     std::unique_ptr<QtWidgetsApplication1> window;
-    bool switching = false;
-    std::function<void()> openWorkspace;
-    openWorkspace = [&]() {
+    std::unique_ptr<GlobalData> nextData;
+    std::unique_ptr<StartUpWindow> nextLogin;
+    std::function<void(const QByteArray &, bool)> openWorkspace;
+    openWorkspace = [&](const QByteArray &geometry, bool visible) {
         window = std::make_unique<QtWidgetsApplication1>(data.get());
+        if (!geometry.isEmpty()) window->restoreGeometry(geometry);
         auto *session = login->sessionLogin();
         QObject::connect(session, &PwdLoginWidget::sessionStatusChanged,
             window.get(), &QtWidgetsApplication1::updateSessionStatus);
         QObject::connect(window.get(), &QtWidgetsApplication1::refreshSessionRequested,
             session, &PwdLoginWidget::refreshSession);
-        QObject::connect(window.get(), &QtWidgetsApplication1::switchEnvironmentRequested, &app, [&]() {
-            if (switching || window->hasActiveTasks() || login->sessionLogin()->isBusy()) return;
-            switching = true;
+        QObject::connect(window.get(), &QtWidgetsApplication1::switchEnvironmentRequested, window.get(), [&]() {
+            if (nextLogin || !window->canSwitchEnvironment() || login->sessionLogin()->isBusy()) return;
             const QString previousEnvironment = lemoncofighelper::CurrentHttpEnvironment();
             const QString nextEnvironment = previousEnvironment == "Pro" ? "Dev2" : "Pro";
-            const bool wasHidden = !window->isVisible();
             login->sessionLogin()->setAutoRefreshEnabled(false);
-            window->setEnabled(false);
+            window->setEnvironmentSwitching(true);
             lemoncofighelper::SetHttpEnvironment(nextEnvironment);
-            auto nextData = std::make_unique<GlobalData>();
-            auto nextLogin = std::make_unique<StartUpWindow>(nextData.get());
-            nextLogin->prepareEnvironmentSwitch();
-            nextLogin->exec();
-            // Destroy failed/pending replies before restoring the original environment.
-            if (!nextData->m_bLogin) {
-                nextLogin.reset();
-                lemoncofighelper::SetHttpEnvironment(previousEnvironment);
-                window->setEnabled(true);
-                login->sessionLogin()->setAutoRefreshEnabled(true);
-                if (!wasHidden) window->restoreFromTray();
-            } else {
+            nextData = std::make_unique<GlobalData>();
+            nextLogin = std::make_unique<StartUpWindow>(nextData.get());
+            QObject::connect(window.get(), &QtWidgetsApplication1::cancelEnvironmentSwitch,
+                nextLogin.get(), &QDialog::reject);
+            // Leave the login callback before releasing either window and its session.
+            QObject::connect(nextLogin.get(), &QDialog::finished, &app, [&, previousEnvironment](int result) {
+                if (!nextLogin) return;
+                if (result != QDialog::Accepted || !nextData->m_bLogin) {
+                    nextLogin.reset();
+                    nextData.reset();
+                    lemoncofighelper::SetHttpEnvironment(previousEnvironment);
+                    window->setEnvironmentSwitching(false);
+                    login->sessionLogin()->setAutoRefreshEnabled(true);
+                    return;
+                }
+                const auto savedGeometry = window->saveGeometry();
+                const bool wasVisible = window->isVisible();
                 window.reset();
                 login.reset();
                 data = std::move(nextData);
                 login = std::move(nextLogin);
-                openWorkspace();
-            }
-            switching = false;
+                openWorkspace(savedGeometry, wasVisible);
+            }, Qt::QueuedConnection);
+            nextLogin->prepareEnvironmentSwitch();
         }, Qt::QueuedConnection);
-        window->show();
+        if (visible) window->show();
         window->updateSessionStatus(session->sessionStatusMessage(), !session->nextRefreshAt().isValid());
         session->setAutoRefreshEnabled(true);
     };
-    openWorkspace();
+    openWorkspace({}, true);
     const int result = app.exec();
     window.reset();
     login.reset();

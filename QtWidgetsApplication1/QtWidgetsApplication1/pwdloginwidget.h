@@ -26,6 +26,7 @@ public:
     void setAutoRefreshEnabled(bool enabled);
     bool isBusy() const { return m_busy; }
     bool hasSavedPassword() const;
+    void loginWithSavedPassword();
     QString sessionStatusMessage() const;
     QDateTime nextRefreshAt() const { return m_nextRefreshAt; }
     QDateTime sessionExpiresAt() const { return m_expiresAt; }
@@ -44,6 +45,7 @@ private slots:
 
 signals:
     void login_success();
+    void loginFailed();
     void tologin();
     void loginBusyChanged(bool busy);
     void sessionStatusChanged(const QString &message, bool warning);
@@ -52,6 +54,7 @@ private:
     void fetchJwtToken();
     void completeLogin();
     void fetchServiceParams();
+    void finishServiceLookup();
     void fetchPlanServiceParams();
     QString saveCredentials(bool onlyIfMissing = false);
     void loadCredentials();
@@ -61,6 +64,7 @@ private:
     void resetSession();
     void setLoginBusy(bool busy);
     void failLogin(const QString &message);
+    void abortReplies();
     void watchReply(QNetworkReply *reply, void (PwdLoginWidget::*handler)(QNetworkReply *));
 
     Ui::PwdLoginWidget *ui;
@@ -73,7 +77,8 @@ private:
     QString forgetPwdUrl;
     QString m_environment, m_credentialsDirectory;
     QString m_userCredentialsDirectory;
-    QPointer<QNetworkReply> m_reply;
+    QList<QPointer<QNetworkReply>> m_replies;
+    bool m_usingSavedLogin = false;
     int m_loginSerial = 0;
     bool m_busy = false;
     QString m_credentialSaveWarning;

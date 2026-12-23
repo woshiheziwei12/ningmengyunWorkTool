@@ -1,4 +1,6 @@
-#include "WecomBrowser.h"
+﻿#include "WecomBrowser.h"
+#include "WecomAttachment.h"
+#include "DiagnosticDownloads.h"
 #include "WecomDocumentData.h"
 #include "LemonWorkToolPaths.h"
 #include "WecomSessionStore.h"
@@ -8,6 +10,7 @@
 #include <QFileInfo>
 #include <QFile>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QSet>
 #include <QCoreApplication>
 #include <QJsonArray>
@@ -90,9 +93,186 @@ void readCookies(ICoreWebView2CookieManager *manager, CookiesReply reply)
         }).Get());
     if (FAILED(hr)) reply(false, {});
 }
+
+// This object belongs to one hidden document peer. COM calls and the timer run on
+// the WebView thread. Only completion metadata crosses back to the worker.
+struct AttachmentDownload {
+    WecomBrowser::DownloadReply reply;
+    QUrl initial, current;
+    QString name, path;
+    UINT64 id = 0;
+    int redirects = 0;
+    bool gzip = false;
+    int httpStatus = 0;
+    qint64 expected = 0;
+    QElapsedTimer elapsed, navigationEnded;
+    qint64 lastReceived = 0;
+    qint64 lastProgressMs = 0;
+    QTimer timer;
+    ComPtr<ICoreWebView2DownloadOperation> operation;
+
+    AttachmentDownload()
+    {
+        QObject::connect(&timer, &QTimer::timeout, &timer, [this] { poll(); });
+    }
+
+    void finish(const QJsonObject &result)
+    {
+        if (!reply) return;
+        timer.stop();
+        auto done = std::move(reply);
+        reply = {};
+        if (operation && !result["ok"].toBool()) operation->Cancel();
+        operation.Reset();
+        initial.clear();
+        current.clear();
+        done(result);
+    }
+
+    void fail(const QString &code, const QString &message, const QString &serverCode = {})
+    {
+        const bool doc = WecomAttachment::document(current);
+        finish(WecomAttachment::failure(doc ? "document" : "download", code,
+            (doc ? QStringLiteral("企微文档接口：") : QStringLiteral("企微下载节点：")) + message,
+            httpStatus, serverCode));
+    }
+
+    void starting(ICoreWebView2NavigationStartingEventArgs *args)
+    {
+        LPWSTR raw = nullptr;
+        args->get_Uri(&raw);
+        const QUrl url(QString::fromWCharArray(raw ? raw : L""), QUrl::StrictMode);
+        CoTaskMemFree(raw);
+        UINT64 nav = 0;
+        BOOL redirected = FALSE;
+        if (SUCCEEDED(args->get_NavigationId(&nav)) && SUCCEEDED(args->get_IsRedirected(&redirected))) {
+            if (!id && !redirected && url == initial) {
+                id = nav;
+                return;
+            }
+            if (id && nav == id && redirected && ++redirects <= 3
+                && WecomAttachment::allowedRedirect(current, url, name)) {
+                current = url;
+                gzip = false;
+                httpStatus = 0;
+                return;
+            }
+        }
+        args->put_Cancel(TRUE);
+        if (!id || nav == id)
+            fail("invalid_attachment", QStringLiteral("附件跳转不受支持，请核对文件及登录状态。"));
+    }
+
+    void response(const QUrl &url, ICoreWebView2WebResourceResponseView *view)
+    {
+        if (!reply || !id || url != current || !view) return;
+        int status = 0;
+        if (FAILED(view->get_StatusCode(&status)) || (status >= 300 && status < 400)) return;
+        httpStatus = status;
+        ComPtr<ICoreWebView2HttpResponseHeaders> headers;
+        LPWSTR raw = nullptr;
+        if (SUCCEEDED(view->get_Headers(&headers)) && headers)
+            headers->GetHeader(L"X-C2C-RETCODE", &raw);
+        const QString serverCode = QString::fromWCharArray(raw ? raw : L"").trimmed();
+        CoTaskMemFree(raw);
+        if (status == 200 && !WecomAttachment::businessError(serverCode)) {
+            raw = nullptr;
+            if (headers && SUCCEEDED(headers->GetHeader(L"Content-Encoding", &raw)) && raw)
+                gzip = QString::fromWCharArray(raw).trimmed().compare("gzip", Qt::CaseInsensitive) == 0;
+            CoTaskMemFree(raw);
+            return;
+        }
+        if (status == 401 || status == 403)
+            fail("access_denied", QStringLiteral("请检查附件权限或重新扫码。"), serverCode);
+        else
+            fail("attachment_failed", QStringLiteral("文件请求失败。"), serverCode);
+    }
+
+    void accept(ICoreWebView2DownloadStartingEventArgs *args)
+    {
+        // Never let a late or unrelated download open a dialog or choose a path.
+        args->put_Handled(TRUE);
+        ComPtr<ICoreWebView2DownloadOperation> incoming;
+        if (!reply || !id || operation || FAILED(args->get_DownloadOperation(&incoming)) || !incoming) {
+            args->put_Cancel(TRUE);
+            return;
+        }
+        LPWSTR raw = nullptr;
+        incoming->get_Uri(&raw);
+        const QUrl url(QString::fromWCharArray(raw ? raw : L""), QUrl::StrictMode);
+        CoTaskMemFree(raw);
+        raw = nullptr;
+        const HRESULT mimeResult = incoming->get_MimeType(&raw);
+        const QString mime = QString::fromWCharArray(raw ? raw : L"").section(';',0,0).trimmed().toLower();
+        CoTaskMemFree(raw);
+        INT64 total = -1;
+        if ((url != current && url != initial) || FAILED(mimeResult)
+            || mime == "text/html" || mime == "application/xhtml+xml"
+            || FAILED(incoming->get_TotalBytesToReceive(&total)) || !WecomAttachment::plausibleDownloadSize(total, expected, gzip)) {
+            args->put_Cancel(TRUE);
+            fail("invalid_file", QStringLiteral("下载地址、类型或大小与附件不符。"));
+            return;
+        }
+        if (WecomAttachment::downloadAgent(current)) {
+            raw = nullptr;
+            const HRESULT result = incoming->get_ContentDisposition(&raw);
+            const QString disposition = QString::fromWCharArray(raw ? raw : L"");
+            CoTaskMemFree(raw);
+            if (FAILED(result) || !WecomAttachment::agentDispositionMatches(disposition, name)) {
+                args->put_Cancel(TRUE);
+                fail("invalid_file", QStringLiteral("文档下载返回的文件名与工单附件不符。"));
+                return;
+            }
+        }
+        const auto destination = QDir::toNativeSeparators(path).toStdWString();
+        if (FAILED(args->put_ResultFilePath(destination.c_str()))) {
+            args->put_Cancel(TRUE);
+            fail("file_error", QStringLiteral("无法设置附件临时路径。"));
+            return;
+        }
+        operation = incoming;
+    }
+
+    void poll()
+    {
+        if (!reply) return;
+        const qint64 now = elapsed.elapsed();
+        if (now >= DiagnosticDownloads::FileTimeoutMs) {
+            fail("wecom_timeout", QStringLiteral("单个附件下载超过 60 分钟。"));
+            return;
+        }
+        // A navigation turned into a download may complete as canceled before DownloadStarting.
+        if (!operation) {
+            if (now >= DiagnosticDownloads::FileIdleTimeoutMs) {
+                fail("wecom_timeout", QStringLiteral("等待附件下载开始超过 10 分钟。"));
+                return;
+            }
+            if (navigationEnded.isValid() && navigationEnded.hasExpired(3000))
+                fail("attachment_failed", QStringLiteral("未收到附件，请核对文件权限与登录状态。"));
+            return;
+        }
+        COREWEBVIEW2_DOWNLOAD_STATE state{};
+        INT64 received = 0;
+        if (FAILED(operation->get_State(&state)) || FAILED(operation->get_BytesReceived(&received))
+            || state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED) {
+            fail("network_error", QStringLiteral("下载中断，请检查网络和可用空间。"));
+        } else if (received > expected || (state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED && !gzip && received != expected)) {
+            fail("invalid_file", QStringLiteral("下载内容长度与工单不符。"));
+        } else if (state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED) {
+            finish({{"ok",true}});
+        } else if (received > lastReceived) {
+            lastReceived = received;
+            lastProgressMs = now;
+        } else if (now - lastProgressMs >= DiagnosticDownloads::FileIdleTimeoutMs) {
+            fail("wecom_timeout", QStringLiteral("附件下载连续 10 分钟没有进度。"));
+        }
+    }
+};
 }
 
 struct WecomBrowser::Impl {
+    std::unique_ptr<AttachmentDownload> attachment;
+    bool downloadEventsReady = false;
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> web;
     ComPtr<ICoreWebView2CookieManager> cookies;
@@ -180,7 +360,7 @@ QUrl WecomBrowser::reusableDocumentUrl(const QUrl &url) const
 
 WecomBrowser::~WecomBrowser()
 {
-    d->replies.clear();
+    cancelRequests();
     if (d->controller) d->controller->Close();
     d->cookies.Reset();
     d->web.Reset();
@@ -259,6 +439,7 @@ void WecomBrowser::resetFailedBrowser(const QString &message)
     cancelRequests();
     QTimer::singleShot(0, this, [this, message]() {
         if (d->controller) d->controller->Close();
+        d->attachment.reset();
         d->cookies.Reset();
         d->web.Reset();
         d->controller.Reset();
@@ -356,9 +537,14 @@ void WecomBrowser::initialize()
                         settings->put_IsStatusBarEnabled(FALSE);
                     }
                     EventRegistrationToken token{};
-                    state.web->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
+                    const HRESULT startingResult = state.web->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
                         [guard, generation](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *args) -> HRESULT {
                             if (!guard || guard->d->generation != generation) return S_OK;
+                            if (guard->d->attachment) {
+                                if (guard->d->attachment->reply) guard->d->attachment->starting(args);
+                                else args->put_Cancel(TRUE);
+                                return S_OK;
+                            }
                             args->get_NavigationId(&guard->d->navigationId);
                             qInfo().noquote() << "[WecomBrowser] navigation-start browser=" << guard->d->channel
                                 << "navigationId=" << guard->d->navigationId;
@@ -376,10 +562,22 @@ void WecomBrowser::initialize()
                             }
                             return S_OK;
                         }).Get(), &token);
-                    state.web->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
+                    const HRESULT completedResult = state.web->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
                         [guard, generation](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
                             if (!guard || guard->d->generation != generation) return S_OK;
                             UINT64 navigationId = 0; args->get_NavigationId(&navigationId);
+                            if (guard->d->attachment) {
+                                auto &job = *guard->d->attachment;
+                                if (job.reply && navigationId == job.id) {
+                                    job.navigationEnded.start();
+                                    ComPtr<ICoreWebView2NavigationCompletedEventArgs2> details;
+                                    int status = 0;
+                                    if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(details.GetAddressOf())))
+                                        && SUCCEEDED(details->get_HttpStatusCode(&status)) && status > 0)
+                                        job.httpStatus = status;
+                                }
+                                return S_OK;
+                            }
                             if (guard->d->navigationId && navigationId != guard->d->navigationId) {
                                 qInfo().noquote() << "[WecomBrowser] stale-navigation browser=" << guard->d->channel << "navigationId=" << navigationId;
                                 return S_OK;
@@ -442,14 +640,20 @@ void WecomBrowser::initialize()
                                 && (!guard->d->navigationId || guard->d->navigationId == navigationId)) emit guard->documentDomLoaded();
                             return S_OK;
                         }).Get(), &token);
-                    web2->add_WebResourceResponseReceived(Callback<ICoreWebView2WebResourceResponseReceivedEventHandler>(
+                    const HRESULT responseResult = web2->add_WebResourceResponseReceived(Callback<ICoreWebView2WebResourceResponseReceivedEventHandler>(
                         [guard, generation](ICoreWebView2 *, ICoreWebView2WebResourceResponseReceivedEventArgs *args) -> HRESULT {
                             if (!guard || guard->d->generation != generation) return S_OK;
-                            ComPtr<ICoreWebView2WebResourceRequest> request; args->get_Request(&request);
+                            ComPtr<ICoreWebView2WebResourceRequest> request;
+                            if (FAILED(args->get_Request(&request)) || !request) return S_OK;
                             LPWSTR uri = nullptr; request->get_Uri(&uri);
                             QUrl url(QString::fromWCharArray(uri ? uri : L"")); CoTaskMemFree(uri);
-                            if (!isDocumentOrigin(url)) return S_OK;
-                            ComPtr<ICoreWebView2WebResourceResponseView> response; args->get_Response(&response);
+                            if (!isDocumentOrigin(url) && !guard->d->attachment) return S_OK;
+                            ComPtr<ICoreWebView2WebResourceResponseView> response;
+                            if (FAILED(args->get_Response(&response)) || !response) return S_OK;
+                            if (guard->d->attachment) {
+                                guard->d->attachment->response(url, response.Get());
+                                return S_OK;
+                            }
                             int status = 0; response->get_StatusCode(&status);
                             if (status >= 400) qWarning().noquote() << "[WecomBrowser] http-error browser=" << guard->d->channel
                                 << "httpStatus=" << status << "documentApi=" << url.path().startsWith("/dop-api/");
@@ -470,6 +674,8 @@ void WecomBrowser::initialize()
                                 }).Get());
                             return S_OK;
                         }).Get(), &token);
+                    state.downloadEventsReady = SUCCEEDED(startingResult) && SUCCEEDED(completedResult)
+                        && SUCCEEDED(responseResult);
                     guard->syncBounds();
                     guard->restoreSession();
                     return S_OK;
@@ -658,7 +864,59 @@ void WecomBrowser::runDataRequest(const QJsonObject &request, Reply reply)
     if (FAILED(hr)) reply({}, hrError(QStringLiteral("调用文档数据接口"), hr));
 }
 
-void WecomBrowser::cancelRequests() { d->replies.clear(); }
+void WecomBrowser::downloadAttachment(const QUrl &url, const QString &name, const QString &temporaryPath,
+                                      qint64 expected, DownloadReply reply)
+{
+    if (!d->web || d->resetting || !d->sessionReady || (d->attachment && d->attachment->reply)
+        || expected <= 0 || expected > WecomAttachment::MaxBytes || name.isEmpty()
+        || !(WecomAttachment::document(url) || WecomAttachment::fileObject(url, name))) {
+        reply(WecomAttachment::failure("document","invalid_attachment",QStringLiteral("个人会话或附件地址无效。")));
+        return;
+    }
+    if (!d->attachment) {
+        const QPointer<WecomBrowser> guard(this);
+        const auto generation = d->generation;
+        ComPtr<ICoreWebView2_4> web4;
+        EventRegistrationToken token{};
+        if (!d->downloadEventsReady || FAILED(d->web.As(&web4)) || FAILED(web4->add_DownloadStarting(
+            Callback<ICoreWebView2DownloadStartingEventHandler>(
+                [guard, generation](ICoreWebView2 *, ICoreWebView2DownloadStartingEventArgs *args) -> HRESULT {
+                    if (guard && guard->d->generation == generation && guard->d->attachment)
+                        guard->d->attachment->accept(args);
+                    else
+                        args->put_Cancel(TRUE);
+                    return S_OK;
+                }).Get(), &token))) {
+            reply(WecomAttachment::failure("document","browser_unavailable",
+                QStringLiteral("无法启动企微附件下载，请更新 WebView2 Runtime。")));
+            return;
+        }
+        d->attachment.reset(new AttachmentDownload);
+    }
+    auto &job = *d->attachment;
+    job.initial = job.current = url;
+    job.name = name;
+    job.path = temporaryPath;
+    job.expected = expected;
+    job.id = 0;
+    job.httpStatus = job.redirects = 0;
+    job.gzip = false;
+    job.navigationEnded.invalidate();
+    job.reply = std::move(reply);
+    job.lastReceived = job.lastProgressMs = 0;
+    job.elapsed.start();
+    job.timer.start(200);
+    const auto address = url.toString(QUrl::FullyEncoded).toStdWString();
+    if (FAILED(d->web->Navigate(address.c_str())))
+        job.fail("network_error", QStringLiteral("无法发起附件请求。"));
+}
+
+void WecomBrowser::cancelRequests()
+{
+    d->replies.clear();
+    if (d->attachment && d->attachment->reply)
+        d->attachment->fail("network_error", QStringLiteral("浏览器已停止或断开。"));
+}
 void WecomBrowser::stop()
 {
     cancelRequests();

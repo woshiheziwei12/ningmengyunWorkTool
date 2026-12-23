@@ -177,13 +177,14 @@ struct XzdColumn {
     QString name;
     QString type;
 };
-static QVector<XzdColumn> xzdColumns(const QString& table)
+static QVector<XzdColumn> xzdColumns(const QString& table, int subjectColumns)
 {
     // Source dump order is not SQL Server's physical column order. Positions
     // below are checked against both GBK and UTF-16 Ver 3.1 fixtures.
     QString spec;
     if (table == "km")
-        spec = "1:kmdm:s,2:kmmc:t,3:kmlb:s,4:kmxz:s,5:yefx:s,8:bm:i";
+        spec = subjectColumns == 15 ? "1:kmdm:s,2:kmmc:t,3:kmlb:s,4:kmxz:s,5:yefx:s,7:bm:i"
+                                    : "1:kmdm:s,2:kmmc:t,3:kmlb:s,4:kmxz:s,5:yefx:s,8:bm:i";
     else if (table == "dwtx")
         spec = "1:dqh:s,2:dqmc:t,3:dwdm:s,4:dwmc:t";
     else if (table == "z_items")
@@ -192,15 +193,24 @@ static QVector<XzdColumn> xzdColumns(const QString& table)
         spec = "1:id:i,2:dm:s,3:kmdm:s";
     else if (table == "z_proj")
         spec = "1:id:s,2:dm:s,7:kmdm:s,11:dqh:s,12:dwdm:s";
-    else if (table == "z_dwwl")
+    else if (table == "z_dwwl") {
         spec = "1:id:i,2:mon:i,8:kmdm:s,9:j:n,10:d:n,15:dqh:s,16:dwdm:s";
+        // 27 列往来表也出现在旧版中，仅对已核实的 15 列科目布局读取部门。
+        if (subjectColumns == 15)
+            spec += ",20:bmry:s";
+    } else if (table == "bmhz" && subjectColumns == 15)
+        spec = "50:bmdm:s,51:kmdm:s,52:jhd:s,53:ncye:n";
     else if (table == "z_gr" || table == "z_bmry")
         spec = "1:dm:s,2:xm:t";
     else if (table == "z_grwl")
         spec = "1:id:i,2:mon:i,8:xm:s,10:kmdm:s,11:j:n,12:d:n";
     else if (table == "z_pzxm")
         spec = "1:id:i,2:mon:i,3:pzlx:s,4:pzh:s,5:id2:i,6:proj:s,7:je:n,8:kmdm:s,9:j:n,10:d:n";
-    else if (QRegularExpression("^z_pz(0[1-9]|1[0-2])$").match(table).hasMatch())
+    else if (subjectColumns == 15 && table.startsWith("z_pz")) {
+        // 48 列月表的分录号和制单人不同于旧布局。仅投影采集用列，其余保留在原始文件中。
+        spec = "1:id2:i,2:jzbz:i,3:pzrq:d,4:pzlx:s,5:pzh:s,6:fj:i,7:zy:t,8:kmdm:s,9:j:n,10:d:n,"
+               "12:zdy:t,15:shbz:i,18:dqh:s,20:sl:n,22:dwdm:s,23:lxr:s,25:bmry:s,29:proj:s";
+    } else if (QRegularExpression("^z_pz(0[1-9]|1[0-2])$").match(table).hasMatch())
         spec = "1:id:i,2:jzbz:i,3:pzrq:d,4:pzlx:s,5:pzh:s,6:fj:i,7:zy:t,8:kmdm:s,9:j:n,10:d:n,12:shy:t,13:zdy:t,14:czy:"
                "t,15:shbz:i,16:wbje:n,17:hl:n,18:dqh:s,20:sl:n,21:dj:n,22:dwdm:s,23:lxr:s,24:jsr:s,25:bmry:s,26:jzy:t,"
                "27:id1:i,28:id2:i,29:proj:s";
@@ -218,18 +228,28 @@ static QVector<XzdColumn> xzdColumns(const QString& table)
     }
     return cols;
 }
-static QStringList xzdCollectorTables()
+static QStringList xzdCollectorTables(int subjectColumns)
 {
     QStringList names = { "km", "hz", "slhz", "dwtx", "z_items", "z_projkm", "z_proj", "z_dwwl", "z_gr", "z_grwl",
         "z_bmry", "z_pzxm" };
+    if (subjectColumns == 15)
+        names.append("bmhz");
     for (int m = 1; m <= 12; ++m)
         names.append(QString("z_pz%1").arg(m, 2, 10, QChar('0')));
     return names;
 }
-static QList<int> xzdWidths(const QString& table)
+static QList<int> xzdWidths(const QString& table, int subjectColumns)
 {
     if (table == "km")
-        return { 9, 31 };
+        return { 9, 15, 31 };
+    if (subjectColumns == 15) {
+        if (table == "bmhz")
+            return { 57 };
+        if (table == "z_dwwl")
+            return { 27 };
+        if (table.startsWith("z_pz") && table != "z_pzxm")
+            return { 48 };
+    }
     if (table == "hz" || table == "slhz")
         return { 32, 35 };
     if (table == "dwtx")
@@ -254,6 +274,13 @@ static QList<int> xzdWidths(const QString& table)
         return { 39, 62 };
     return {};
 }
+static QDateTime xzdVoucherDate(QString value)
+{
+    if (value.contains('/'))
+        return QDateTime::fromString(value, "yyyy/M/d HH:mm:ss");
+    return QDateTime::fromString(value.replace('.', '-'), "yyyy-MM-dd HH:mm:ss");
+}
+
 static QString xzdValue(const QString& value, const XzdColumn& col)
 {
     if (value.isEmpty())
@@ -269,9 +296,7 @@ static QString xzdValue(const QString& value, const XzdColumn& col)
         return QString::number(n);
     }
     if (col.type == "d") {
-        QString normalized = value;
-        normalized.replace('.', '-');
-        const auto dt = QDateTime::fromString(normalized, "yyyy-MM-dd HH:mm:ss");
+        const auto dt = xzdVoucherDate(value);
         xzdRequire(dt.isValid(), xzdText(u8"日期字段无效：") + col.name);
         return xzdQuote(dt.toString("yyyy-MM-ddTHH:mm:ss"));
     }
@@ -331,9 +356,6 @@ XinZhongDaBackupAnalysis XinZhongDaBackupRestorer::analyze(
                 xzdRequire(text.endsWith("\r\n"), name + xzdText(u8"：缺少行结束标记。"));
                 auto lines = text.split("\r\n", QString::KeepEmptyParts);
                 lines.removeLast();
-                const auto columns = xzdColumns(name);
-                const auto widths = xzdWidths(name);
-                const bool vouchers = QRegularExpression("^z_pz(0[1-9]|1[0-2])$").match(name).hasMatch();
                 for (const auto& line : lines) {
                     xzdCheckCancel(cancel);
                     const auto row = line.split('\t', QString::KeepEmptyParts);
@@ -341,23 +363,6 @@ XinZhongDaBackupAnalysis XinZhongDaBackupRestorer::analyze(
                         table.columns = row.size();
                     xzdRequire(
                         row.size() == table.columns && row.size() <= 256, name + xzdText(u8"：字段数量不一致。"));
-                    if (!columns.isEmpty()) {
-                        xzdRequire(widths.contains(table.columns),
-                            name + xzdText(u8"：尚未验证的字段布局，拒绝按列序猜测恢复。"));
-                        for (const auto& col : columns)
-                            xzdValue(row[col.position - 1], col);
-                    }
-                    if (vouchers) {
-                        ++result.voucherRows;
-                        if (row[14] == "1")
-                            ++result.approvedVoucherRows;
-                        QString date = row[2];
-                        date.replace('.', '-');
-                        const auto dt = QDateTime::fromString(date, "yyyy-MM-dd HH:mm:ss");
-                        result.lastVoucherDate = qMax(result.lastVoucherDate, dt.toString("yyyy-MM-dd HH:mm:ss"));
-                        xzdRequire(dt.date().year() == result.year && dt.date().month() == name.right(2).toInt(),
-                            name + xzdText(u8"：凭证日期与备份年度/月表不一致。"));
-                    }
                     table.rows.append(row);
                 }
             }
@@ -368,6 +373,35 @@ XinZhongDaBackupAnalysis XinZhongDaBackupRestorer::analyze(
         for (int m = 1; m <= 12; ++m)
             xzdRequire(result.tables.contains(QString("z_pz%1").arg(m, 2, 10, QChar('0'))),
                 xzdText(u8"缺少月份凭证表，不能确认备份完整。"));
+        // 全部表读完后再按该年度的科目布局校验，避免依赖 bmhz、km 等文件的枚举顺序。
+        result.subjectColumns = result.tables.value("km").columns;
+        const auto collectorTables = xzdCollectorTables(result.subjectColumns);
+        for (const auto& name : collectorTables) {
+            const auto table = result.tables.constFind(name);
+            if (table == result.tables.cend() || table->rows.isEmpty())
+                continue;
+            xzdRequire(xzdWidths(name, result.subjectColumns).contains(table->columns),
+                xzdText(u8"%1：尚未验证的字段布局（%2 列，科目表 %3 列），拒绝按列序猜测恢复。")
+                    .arg(name).arg(table->columns).arg(result.subjectColumns));
+            const auto columns = xzdColumns(name, result.subjectColumns);
+            const bool vouchers = name.startsWith("z_pz") && name != "z_pzxm";
+            for (const auto& row : table->rows) {
+                xzdCheckCancel(cancel);
+                for (const auto& col : columns)
+                    xzdValue(row.at(col.position - 1), col);
+                if (!vouchers)
+                    continue;
+                const auto dt = xzdVoucherDate(row.at(2));
+                xzdRequire(dt.isValid() && dt.date().year() == result.year && dt.date().month() == name.right(2).toInt(),
+                    name + xzdText(u8"：凭证日期与备份年度/月表不一致。"));
+                ++result.voucherRows;
+                if (row.at(14) == "1")
+                    ++result.approvedVoucherRows;
+                result.lastVoucherDate = qMax(result.lastVoucherDate, dt.toString("yyyy-MM-dd HH:mm:ss"));
+            }
+            if (name == "bmhz")
+                result.departmentBalanceRows = table->rows.size();
+        }
         result.fingerprint = digest.result();
         result.success = true;
         xzdProgress(progress,
@@ -624,9 +658,9 @@ XinZhongDaRestoreResult XinZhongDaBackupRestorer::restoreMany(const T3SqlConnect
         for (const auto& fresh : snapshots) {
             xzdProgress(progress, xzdText(u8"正在恢复 %1 年：%2").arg(fresh.year).arg(fresh.directory));
             xzdExec(session.db, "USE " + xzdId(targetDatabase(accountCode, fresh.year)));
-            for (const auto& name : xzdCollectorTables()) {
+            for (const auto& name : xzdCollectorTables(fresh.subjectColumns)) {
                 xzdCheckCancel(cancel);
-                const auto columns = xzdColumns(name);
+                const auto columns = xzdColumns(name, fresh.subjectColumns);
                 QStringList definitions, names;
                 for (const auto& col : columns) {
                     definitions.append(xzdId(col.name) + " " + xzdType(col.type) + " NULL");

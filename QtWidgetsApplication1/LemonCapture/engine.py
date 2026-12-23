@@ -11,20 +11,28 @@ from pathlib import Path
 from mitmproxy.options import Options
 from mitmproxy.tools.dump import DumpMaster
 
-LIMIT = 128 * 1024
-HEADER_VALUES = {
-    "content-type", "content-length", "accept", "accept-encoding", "date", "content-encoding",
-    "cache-control", "connection", "server", "host", "user-agent", "transfer-encoding",
-    "accept-language", "content-language", "vary",
-    "request-id", "x-request-id", "trace-id", "x-trace-id", "traceparent", "x-correlation-id",
-    "x-client-version", "x-app-version", "x-api-version", "content-range", "range", "retry-after",
-    "accept-ranges", "allow", "last-modified", "expires", "age", "access-control-allow-methods",
-}
+# Keep these bounds in sync with CaptureLimits in src/Records.cs.
+LIMIT = 4 * 1024 * 1024
+HEADER_COUNT = 500
+HEADER_NAME = 1024
+HEADER_VALUE = 64 * 1024
+HEADER_TOTAL = 1024 * 1024
+URL_LIMIT = 64 * 1024
 
 
 def headers(message):
-    return [{"name": k[:128], "value": v[:2048] if k.lower() in HEADER_VALUES else "[已隐藏]"}
-            for k, v in list(message.headers.items(multi=True))[:100]]
+    result = []
+    total = 0
+    for k, v in message.headers.items(multi=True):
+        if len(result) >= HEADER_COUNT:
+            break
+        k, v = k[:HEADER_NAME], v[:HEADER_VALUE]
+        total += len(k) + len(v) + 4
+        # Bound the pipe entry too, so oversized headers cannot discard a body.
+        if total > HEADER_TOTAL:
+            return [{"name": "[头部超过 1 Mi 字符，省略]", "value": ""}]
+        result.append({"name": k, "value": v})
+    return result
 
 
 def body(message):
@@ -51,7 +59,7 @@ def entry(flow):
     return {
         "startedDateTime": datetime.datetime.fromtimestamp(start).isoformat(timespec="milliseconds"),
         "time": round((end - start)*1000, 1),
-        "request": {"method": req.method, "url": req.pretty_url[:16384],
+        "request": {"method": req.method, "url": req.pretty_url[:URL_LIMIT],
                     "headers": headers(req), "postData": body(req)},
         "response": {"status": res.status_code, "headers": headers(res),
                      "content": body(res)} if res else {"status": "失败"},
@@ -81,7 +89,7 @@ class Reporter:
 
 def create_master(options, reporter):
     master = DumpMaster(options, with_termlog=False, with_dumper=False)
-    options.update(stream_large_bodies="128k", onboarding=False)
+    options.update(stream_large_bodies=str(LIMIT), onboarding=False)
     master.addons.add(reporter)
     return master
 

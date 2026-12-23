@@ -4,7 +4,7 @@
 // Increment PATCH only when the user explicitly requests a version change (see AGENTS.md).
 #define LEMON_VERSION_MAJOR 1
 #define LEMON_VERSION_MINOR 0
-#define LEMON_VERSION_PATCH 1
+#define LEMON_VERSION_PATCH 3
 
 #define LEMON_VERSION_STRINGIFY_IMPL(value) #value
 #define LEMON_VERSION_STRINGIFY(value) LEMON_VERSION_STRINGIFY_IMPL(value)

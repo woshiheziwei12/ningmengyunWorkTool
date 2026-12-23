@@ -30,10 +30,16 @@
     <ClCompile Include="Common\LocalToolEndpoint.cpp" />
     <ClInclude Include="Common\LocalToolEndpoint.h" />
     <ClCompile Include="Common\LocalToolServer.cpp" />
+    <ClCompile Include="Common\CloudCommands.cpp" />
+    <ClInclude Include="Common\CloudCommands.h" />
+    <ClCompile Include="..\LemonWorkToolCli\accountsetservice.cpp" />
+    <ClCompile Include="..\LemonWorkToolCli\backupservice.cpp" />
+    <ClCompile Include="..\LemonWorkToolCli\networkutils.cpp" />
     <ClCompile Include="Common\DiagnosticDownloads.cpp" />
     <ClCompile Include="Common\CloudBackupRestore.cpp" />
     <QtMoc Include="Common\CloudBackupRestore.h" />
     <ClInclude Include="Common\DiagnosticDownloads.h" />
+    <ClInclude Include="Common\WecomAttachment.h" />
     <ClCompile Include="DiagnosticDownloadWidget.cpp" />
     <ClInclude Include="DiagnosticDownloadWidget.h" />
     <ClInclude Include="Common\LocalToolServer.h" />

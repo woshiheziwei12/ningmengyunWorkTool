@@ -1,4 +1,4 @@
-#include "toolcommands.h"
+﻿#include "toolcommands.h"
 #include "Common/counterpartyconversion.h"
 #include "cliarguments.h"
 #include "cliresult.h"
@@ -7,6 +7,8 @@
 #include "Common/WecomDocumentCatalog.h"
 #include "Common/WecomDocumentReader.h"
 #include "Common/LocalToolEndpoint.h"
+#include "Common/DiagnosticDownloads.h"
+#include "Common/LocalSqlInstances.h"
 #include "Common/access2003converter.h"
 #include "Common/LixinBackupConverter.h"
 
@@ -60,6 +62,7 @@ CliResult localFailure(const QString &command, const QString &code, const QStrin
         || code == "auth_required" || code == "environment_mismatch" || code == "importer_mismatch") exitCode = ExitAuthError;
     else if (code == "invalid_date" || code == "invalid_document" || code == "invalid_url" || code == "document_not_found"
         || code == "invalid_request" || code == "invalid_environment" || code == "invalid_import_id"
+        || code == "invalid_confirmation" || code == "backup_selection_required"
         || code == "invalid_backup_set" || code == "invalid_sql_instance" || code == "bak_catalog_not_found"
         || code == "invalid_platform" || code == "instance_mismatch") exitCode = ExitArgumentError;
     else if (code == "file_error" || code == "catalog_error") exitCode = ExitFileError;
@@ -67,7 +70,7 @@ CliResult localFailure(const QString &command, const QString &code, const QStrin
     else if (code == "response_too_large" || code == "invalid_response") exitCode = ExitDataError;
     else if (code == "tool_not_running" || code == "read_timeout" || code == "tool_disconnected"
         || code == "connection_failed" || code == "result_wait_timeout"
-        || code == "upload_state_unknown" || code == "restore_state_unknown")
+        || code == "cleanup_state_unknown" || code == "operation_state_unknown" || code == "upload_state_unknown" || code == "restore_state_unknown")
         exitCode = ExitNetworkError;
     return CliResult::failure(command, code.toUpper(), message, exitCode, details);
 }
@@ -180,9 +183,15 @@ CliResult runDiagnostics(const CliArguments &args)
     if (input.error() != QFileDevice::NoError || !input.atEnd() || request.isEmpty() || request.contains("protocolVersion"))
         return localFailure(command,"invalid_request",QStringLiteral("需要单个 JSON 对象。"));
     request["protocolVersion"] = LocalToolEndpoint::ProtocolVersion;
+    // An older desktop must reject this request before reading a document.
+    if ((request["action"]=="issue" || request["action"]=="manual") && request.contains("number")) {
+        if (request.contains("personalOnly") && !request.value("personalOnly").toBool())
+            return localFailure(command,"invalid_request",QStringLiteral("按编号取资料仅支持个人文档会话。"));
+        request["personalOnly"] = true;
+    }
     if (QJsonDocument(request).toJson(QJsonDocument::Compact).size() + 1 > LocalToolEndpoint::MaxRequestBytes)
         return localFailure(command,"invalid_request",QStringLiteral("请求超过 8 KiB。"));
-    return callLocalTool(command,"Diagnostics",request,1810000);
+    return callLocalTool(command,"Diagnostics",request,DiagnosticDownloads::CliTimeoutMs);
 }
 
 CliResult runDataCommand(const CliArguments &args)
@@ -407,6 +416,89 @@ CliResult waitForLocalTask(const QString &command, const QString &service, const
     return localFailure(command, "result_wait_timeout", QStringLiteral("在等待上限内未返回任务终态，请用原任务 ID 继续查询。"), last);
 }
 
+CliResult runCloudCommand(const CliArguments &args, const QString &command)
+{
+    const auto bad = [&](const QString &message) {
+        return CliResult::failure(command, "ARGUMENT_ERROR", message, ExitArgumentError);
+    };
+    const auto action = command.section('.', -1);
+    const bool select = action == "delete" || action == "backup";
+    QStringList options{"http-env","timeout-ms"}, flags;
+    if (select) {
+        options << "as-id";
+        flags << "all" << "last-import";
+        if (action == "delete") options << "confirm";
+        else options << "out";
+    }
+    if (action == "upload") options << "input";
+    if (action == "status") {
+        options << "import-id";
+        flags << "wait";
+    }
+    const auto error = validateOptions(args, flags, options);
+    if (!error.isEmpty()) return bad(error);
+    QJsonObject request{{"protocolVersion", LocalToolEndpoint::ProtocolVersion},{"action",action}};
+    if (args.has("http-env")) {
+        const auto env = args.value("http-env");
+        if (env != "Pro" && env != "Dev2") return bad(QStringLiteral("环境只接受 Pro 或 Dev2。"));
+        request["environment"] = env;
+    }
+    const auto defaultTimeout = action == "backup" ? 1810000 : action == "upload" ? 620000 : 300000;
+    const int timeout = args.value("timeout-ms", QString::number(defaultTimeout)).toInt();
+    if (timeout < 1 || timeout > 1810000) return bad(QStringLiteral("等待时间须为 1 至 1810000 毫秒。"));
+    if (select) {
+        if (args.has("as-id") + args.has("all") + args.has("last-import") + args.has("confirm") != 1)
+            return bad(QStringLiteral("请指定唯一的账套范围，确认删除时只传预览返回的 --confirm。"));
+        if (args.has("confirm")) {
+            if (QUuid(args.value("confirm")).isNull()) return bad(QStringLiteral("删除确认码无效。"));
+            request["confirm"] = args.value("confirm");
+        } else if (args.has("as-id")) {
+            const int id = args.value("as-id").toInt();
+            if (id <= 0) return bad(QStringLiteral("账套编号必须是正整数。"));
+            request["scope"] = "one";
+            request["asId"] = id;
+        } else request["scope"] = args.has("all") ? "all" : "last";
+        if (args.has("out")) {
+            if (args.value("out").trimmed().isEmpty()) return bad(QStringLiteral("备份目录为空。"));
+            request["out"] = QDir(args.value("out")).absolutePath();
+        }
+    } else if (action == "upload") {
+        if (args.values("input").size() != 1) return bad(QStringLiteral("请指定一个 JSON 文件或 --input -。"));
+        const QString path = args.value("input");
+        QFile file(path);
+        if (!(path == "-" ? file.open(stdin,QIODevice::ReadOnly) : file.open(QIODevice::ReadOnly)))
+            return localFailure(command,"file_error",QStringLiteral("无法读取上传参数。"));
+        const auto bytes = file.read(LocalToolEndpoint::MaxRequestBytes + 1);
+        auto input = QJsonDocument::fromJson(bytes).object();
+        if (input.isEmpty() || bytes.size() > LocalToolEndpoint::MaxRequestBytes)
+            return bad(QStringLiteral("上传参数须为 8 KB 以内的 UTF-8 JSON 对象。"));
+        auto files = input.value("files").toObject();
+        if (files.isEmpty()) return bad(QStringLiteral("请提供 files 附件。"));
+        const auto base = path == "-" ? QDir::current() : QFileInfo(path).absoluteDir();
+        for (const auto &key : files.keys()) {
+            const auto value = files.value(key).toString();
+            if (value.trimmed().isEmpty()) return bad(QStringLiteral("附件路径为空。"));
+            files[key] = base.absoluteFilePath(value);
+        }
+        input["files"] = files;
+        request["input"] = input;
+    } else if (action == "status") {
+        const auto id = args.value("import-id").trimmed();
+        if (QUuid(id).isNull()) return bad(QStringLiteral("请传入受理返回的 --import-id。"));
+        request["importId"] = id;
+        if (args.has("wait")) return waitForLocalTask(command,"Cloud",request,timeout,{{"importId",id}});
+    }
+    if (QJsonDocument(request).toJson(QJsonDocument::Compact).size()+1 > LocalToolEndpoint::MaxRequestBytes)
+        return bad(QStringLiteral("请求超过管道长度上限。"));
+    const auto response = callLocalTool(command,"Cloud",request,timeout);
+    if ((action == "upload" || action == "backup" || args.has("confirm"))
+        && (response.errorCode == "READ_TIMEOUT" || response.errorCode == "TOOL_DISCONNECTED"
+            || response.errorCode == "INVALID_RESPONSE"))
+        return localFailure(command,action == "upload" ? "upload_state_unknown" : "operation_state_unknown",
+            QStringLiteral("结果未确认，请先核对账套列表、备份目录或导账记录，避免重复操作。"));
+    return response;
+}
+
 // Uploads or checks a professional ZIP via the active desktop workbench.
 CliResult runPackagesCommand(const CliArguments &args, const QString &command)
 {
@@ -466,25 +558,73 @@ CliResult runPackagesCommand(const CliArguments &args, const QString &command)
     return waitForLocalTask(command, "Packages", request, timeout, {{"environment", environment}, {"importId", importId}});
 }
 
+CliResult runDatabaseCommand(const CliArguments &args, bool status)
+{
+    const QString command = status ? "db.status" : "db.clear";
+    const auto error = validateOptions(args, {}, {"timeout-ms",status ? "job-id" : "confirm"});
+    const int timeout = args.value("timeout-ms",status ? "5000" : "600000").toInt();
+    if (!error.isEmpty() || args.has("http-env") || timeout < 1 || timeout > MaxTimeoutMs)
+        return CliResult::failure(command,"ARGUMENT_ERROR",!error.isEmpty() ? error :
+            QStringLiteral("本机清库不接受环境参数，等待时间须为 1 至 600000 毫秒。"), ExitArgumentError);
+    const bool execute = args.has("confirm");
+    QJsonObject request{{"protocolVersion",LocalToolEndpoint::ProtocolVersion},
+        {"action",status ? "cleanup_status" : execute ? "cleanup_apply" : "cleanup_preview"}};
+    if (execute || args.has("job-id")) {
+        const auto id = args.value(execute ? "confirm" : "job-id");
+        if (QUuid(id).isNull())
+            return CliResult::failure(command,"ARGUMENT_ERROR",QStringLiteral("请使用有效的清库确认码或任务编号。"),ExitArgumentError);
+        request[execute ? "confirm" : "jobId"] = id;
+    }
+    if (!execute) return callLocalTool(command,"Bak",request,timeout);
+    QElapsedTimer budget;
+    budget.start();
+    const auto started = callLocalTool(command,"Bak",request,qMin(timeout,QueryTimeoutMs));
+    const auto jobId = started.data.value("jobId").toString();
+    if (started.errorCode == "READ_TIMEOUT" || started.errorCode == "TOOL_DISCONNECTED"
+        || started.errorCode == "INVALID_RESPONSE" || (started.ok && QUuid(jobId).isNull()))
+        return localFailure(command,"cleanup_state_unknown",QStringLiteral("清库受理状态未知，请执行 db status 核实，不要重复提交。"));
+    if (!started.ok) return started;
+    auto result = waitForLocalTask(command,"Bak",{{"protocolVersion",LocalToolEndpoint::ProtocolVersion},
+        {"action","cleanup_status"},{"jobId",jobId}},timeout-int(budget.elapsed()),started.data);
+    if (!result.ok) result.errorDetails["jobId"] = jobId;
+    else if (result.data.value("status") != "succeeded")
+        return localFailure(command,"cleanup_failed",result.data.value("error").toString(),result.data);
+    return result;
+}
+
 // Requests a BAK inventory, a new restore job, or its latest state from the workbench.
 CliResult runBakCommand(const CliArguments &args, const QString &action)
 {
     const QString command = "bak." + action;
     QStringList options{"timeout-ms"};
-    if (action == "inspect") options << "input" << "staging-dir" << "platform" << "instance";
+    const bool recover = action == "recover";
+    if (action == "inspect" || recover) {
+        options << "input" << "staging-dir" << "platform" << "instance";
+        if (recover) options << "set" << "database";
+    }
     else if (action == "restore") options << "catalog-id" << "set" << "instance" << "database";
     else options << "job-id";
-    const QString error = validateOptions(args, action == "restore" ? QStringList{"wait"} : QStringList{}, options);
+    const auto flags = recover ? QStringList{"preview"} : action == "restore" ? QStringList{"wait"} : QStringList{};
+    const QString error = validateOptions(args, flags, options);
     if (!error.isEmpty()) return CliResult::failure(command, "ARGUMENT_ERROR", error, ExitArgumentError);
-    const bool wait = args.has("wait");
+    const bool wait = recover || args.has("wait");
     bool validTimeout = false;
-    const int defaultTimeout = action == "inspect" || wait ? BakWaitTimeoutMs : QueryTimeoutMs;
+    const int defaultTimeout = recover ? MaxTimeoutMs : action == "inspect" || wait ? BakWaitTimeoutMs : QueryTimeoutMs;
     const int timeout = args.value("timeout-ms", QString::number(defaultTimeout)).toInt(&validTimeout);
     if (!validTimeout || timeout < 1 || timeout > MaxTimeoutMs)
         return CliResult::failure(command, "ARGUMENT_ERROR", QStringLiteral("--timeout-ms 必须是 1 至 600000 的整数。"), ExitArgumentError);
 
-    QJsonObject request{{"protocolVersion", LocalToolEndpoint::ProtocolVersion}, {"action", action}};
-    if (action == "inspect") {
+    QElapsedTimer budget;
+    budget.start();
+    QJsonObject request{{"protocolVersion", LocalToolEndpoint::ProtocolVersion}, {"action", recover ? "inspect" : action}};
+    int set = args.value("set").toInt();
+    QString catalog = args.value("catalog-id");
+    QString instance = args.value("instance");
+    QString database = args.value("database");
+    if (recover && ((args.has("set") && set < 1) || (args.has("database") && database.trimmed().isEmpty())
+        || (args.has("instance") && !LocalSqlInstances::isLocalEndpoint(instance)) || args.has("http-env")))
+        return CliResult::failure(command,"ARGUMENT_ERROR",QStringLiteral("请核对备份集编号、本机实例和目标库名，本地恢复不使用云端环境。"),ExitArgumentError);
+    if (action == "inspect" || recover) {
         const QFileInfo input(args.value("input"));
         const QString platform = args.value("platform", "bak").toLower();
         if (args.values("input").size() != 1 || args.value("input").trimmed().isEmpty())
@@ -494,14 +634,50 @@ CliResult runBakCommand(const CliArguments &args, const QString &action)
             return localFailure(command, "file_error", QStringLiteral("请选择可读取的备份文件或目录。"));
         request["input"] = input.absoluteFilePath();
         if (args.has("platform")) request["platform"] = platform;
-        if (args.has("instance")) request["instance"] = args.value("instance");
+        if (args.has("instance") && (!recover || platform != "bak")) request["instance"] = instance;
         if (args.has("staging-dir")) {
             const QString staging = args.value("staging-dir");
             if (staging.trimmed().isEmpty())
                 return CliResult::failure(command, "ARGUMENT_ERROR", QStringLiteral("--staging-dir 需要目录路径。"), ExitArgumentError);
             request["stagingDirectory"] = QDir().absoluteFilePath(staging);
         }
-        return callLocalTool(command, "Bak", request, timeout);
+        const auto inspected = callLocalTool(command, "Bak", request, timeout);
+        if (!recover || !inspected.ok) return inspected;
+        const auto data = inspected.data;
+        catalog = data.value("catalogId").toString();
+        if (instance.isEmpty()) instance = data.value(platform == "bak" ? "defaultInstance" : "readerInstance").toString();
+        bool known = false;
+        for (const auto &entry : data.value("localInstances").toArray())
+            if (entry.toObject().value("instance").toString().compare(instance,Qt::CaseInsensitive) == 0) known = true;
+        if (!LocalSqlInstances::isLocalEndpoint(instance) || !known)
+            return localFailure(command,"invalid_sql_instance",QStringLiteral("没有唯一的本机目标，请按清单指定 --instance。"),data);
+        const auto entries = data.value("entries").toArray();
+        const bool group = !args.has("set") && data.value("canRestoreAllYears").toBool();
+        QJsonArray candidates;
+        for (const auto &entry : entries) {
+            const auto row = entry.toObject();
+            if (row.value("restorable").toBool() && (!set || row.value("set").toInt() == set)) candidates.append(row);
+        }
+        if (candidates.isEmpty())
+            return localFailure(command,"invalid_backup_set",QStringLiteral("未找到可恢复的备份集，请核对清单。"),data);
+        if ((group && args.has("database")) || (!group && candidates.size() != 1))
+            return localFailure(command,"backup_selection_required",QStringLiteral("存在多个候选库，请根据清单指定 --set，未执行恢复。"),data);
+        const auto row = candidates.first().toObject();
+        set = row.value("set").toInt();
+        if (database.isEmpty()) database = row.value(platform == "bak" ? "database" : "recommendedDatabase").toString();
+        if (database.trimmed().isEmpty())
+            return localFailure(command,"backup_selection_required",QStringLiteral("未提供推荐库名，请按平台规则指定 --database。"),data);
+        request = {{"protocolVersion",LocalToolEndpoint::ProtocolVersion},{"action","restore"}};
+        if (group) request["allYears"] = true;
+        if (args.has("preview")) {
+            auto preview = data;
+            preview["preview"] = true;
+            preview["instance"] = instance;
+            preview["set"] = set;
+            preview["database"] = database;
+            preview["allYears"] = group;
+            return CliResult::success(command,preview);
+        }
     }
     if (action == "status") {
         if (args.has("job-id")) {
@@ -513,21 +689,16 @@ CliResult runBakCommand(const CliArguments &args, const QString &action)
         return callLocalTool(command, "Bak", request, timeout);
     }
 
-    bool validSet = false;
-    const int set = args.value("set").toInt(&validSet);
-    const QString catalog = args.value("catalog-id");
-    const QString instance = args.value("instance");
-    const QString database = args.value("database");
-    if (QUuid(catalog).isNull() || !validSet || set < 1 || instance.trimmed().isEmpty() || database.trimmed().isEmpty())
+    if (QUuid(catalog).isNull() || set < 1 || instance.trimmed().isEmpty() || database.trimmed().isEmpty())
         return CliResult::failure(command, "ARGUMENT_ERROR",
             QStringLiteral("请指定有效的清单 ID、备份集编号、本机实例和新数据库名。"), ExitArgumentError);
     request["catalogId"] = catalog;
     request["set"] = set;
     request["instance"] = instance;
     request["database"] = database;
-    QElapsedTimer budget;
-    budget.start();
-    const auto started = callLocalTool(command, "Bak", request, qMin(timeout, QueryTimeoutMs));
+    const int remaining = timeout - int(budget.elapsed());
+    if (remaining <= 0) return localFailure(command,"read_timeout",QStringLiteral("清单已读取，等待时间已用完，未提交恢复。"));
+    const auto started = callLocalTool(command, "Bak", request, qMin(remaining, QueryTimeoutMs));
     if (started.errorCode == "READ_TIMEOUT" || started.errorCode == "TOOL_DISCONNECTED") {
         return localFailure(command, "restore_state_unknown", QStringLiteral("未确认恢复请求是否已受理，请先执行 bak status。"),
             {{"catalogId", catalog}, {"set", set}, {"instance", instance}, {"database", database}});
@@ -666,8 +837,36 @@ QJsonArray toolCommandHelp()
                 {"--timeout-ms", QStringLiteral("desktop 模式的等待上限，默认 5000 毫秒。")}}},
             {"examples", QJsonArray{".\\LemonWorkToolCli.exe auth cookie",
                 ".\\LemonWorkToolCli.exe auth cookie --source desktop --http-env Dev2"}}},
+        QJsonObject{{"name","cloud list"},{"usage","cloud list [--http-env Pro|Dev2]"},
+            {"summary",QStringLiteral("通过本机管道列出当前工作台可操作的云端账套，返回环境、清单和查询失败的套餐。")},
+            {"options",QJsonObject{{"--http-env",QStringLiteral("可选。核对当前登录环境，省略则跟随工作台。")}}},
+            {"examples",QJsonArray{".\\LemonWorkToolCli.exe cloud list"}}},
+        QJsonObject{{"name","cloud backup"},{"usage","cloud backup (--all | --last-import | --as-id ID) [--out DIR] [--http-env Pro|Dev2]"},
+            {"summary",QStringLiteral("使用工作台会话备份云端账套，返回每个 ZIP 的 localFilePath 和 bytes。")},
+            {"options",QJsonObject{{"--out",QStringLiteral("保存目录，默认使用工作台备份目录。")},
+                {"--all",QStringLiteral("备份当前清单中的所有账套。")},{"--last-import",QStringLiteral("按最新导账任务定位账套。")},
+                {"--as-id",QStringLiteral("单个账套编号。")}}},
+            {"examples",QJsonArray{".\\LemonWorkToolCli.exe cloud backup --all --out D:\\Backups"}}},
+        QJsonObject{{"name","cloud delete"},{"usage","cloud delete (--all | --last-import | --as-id ID | --confirm TOKEN) [--http-env Pro|Dev2]"},
+            {"summary",QStringLiteral("先预览当前工作台的目标账套。核对范围后用一次性确认码移入回收站。")},
+            {"options",QJsonObject{{"--all",QStringLiteral("预览当前账号账套清单中的全部账套。")},
+                {"--last-import",QStringLiteral("预览当前套餐最近一小时内最新 ZIP 或余额表任务对应的账套。")},
+                {"--as-id",QStringLiteral("预览单个账套。")},{"--confirm",QStringLiteral("使用预览的 data.confirm 执行，五分钟内有效，不能同时指定范围。")}}},
+            {"examples",QJsonArray{".\\LemonWorkToolCli.exe cloud delete --all",".\\LemonWorkToolCli.exe cloud delete --last-import"}}},
+        QJsonObject{{"name","balances catalog"},{"usage","balances catalog [--http-env Pro|Dev2]"},
+            {"summary",QStringLiteral("列出来源软件编号、表格字段、必填项、格式和会计准则限制。")},
+            {"options",QJsonObject{{"--http-env",QStringLiteral("可选。核对工作台环境。")}}},
+            {"examples",QJsonArray{".\\LemonWorkToolCli.exe balances catalog"}}},
+        QJsonObject{{"name","balances upload"},{"usage","balances upload --input FILE|- [--http-env Pro|Dev2]"},
+            {"summary",QStringLiteral("通过当前工作台上传科目余额表等附件，新建专业版账套。受理后返回 importId。")},
+            {"options",QJsonObject{{"--input",QStringLiteral("UTF-8 JSON 文件或标准输入，含 software、accountName、startMonth、accountingStandard、taxType、files，可选 importZero。")}}},
+            {"examples",QJsonArray{".\\LemonWorkToolCli.exe balances upload --input balance.json"}}},
+        QJsonObject{{"name","balances status"},{"usage","balances status --import-id ID [--wait] [--timeout-ms MS] [--http-env Pro|Dev2]"},
+            {"summary",QStringLiteral("在任务所属账号、套餐和环境中查询科目余额表导账结果。")},
+            {"options",QJsonObject{{"--import-id",QStringLiteral("受理返回的任务编号。")},{"--wait",QStringLiteral("等待终态，默认上限五分钟。")}}},
+            {"examples",QJsonArray{".\\LemonWorkToolCli.exe balances status --import-id $id --wait"}}},
         QJsonObject{{"name","diagnostics data"},{"usage","diagnostics data --input REQUEST.json|-"},
-            {"summary",QStringLiteral("通过工作台按日期列出和批量下载排查包，也可读取问题资料或检查配置。")},
+            {"summary",QStringLiteral("按编号读取工单，使用工作台个人会话和 WebView2 下载企微附件，支持文档中转和 Excel HTML 格式的 .xls，失败项见 attachmentErrors。按日查询、批量下载排查包和检查配置使用独立的遥测服务。")},
             {"options",QJsonObject{{"--input",QStringLiteral("UTF-8 JSON。list 按 date（默认北京时间今天）和 mobile 片段查询，batch 按 date 和 packageIds 下载。issue 按 number 取工单，可传 attachmentsOnly。manual 用 fileName 精确下载或用 number 查手动包。download 按任务查自动包。status 检查配置。")}}},
             {"examples",QJsonArray{".\\LemonWorkToolCli.exe diagnostics data --input request.json"}}},
         QJsonObject{{"name","wecom editor open"},{"usage","wecom editor open (--url URL | --url-stdin)"},
@@ -739,6 +938,29 @@ QJsonArray toolCommandHelp()
                 {"--wait", QStringLiteral("轮询到结果返回，间隔 3 秒。")},
                 {"--timeout-ms", QStringLiteral("单次查询默认 35000 毫秒。带 --wait 时默认共等待 300000 毫秒。")}}},
             {"examples", QJsonArray{".\\LemonWorkToolCli.exe packages status --http-env Dev2 --import-id '任务ID' --wait"}}},
+        QJsonObject{{"name","bak recover"},{"usage","bak recover --input FILE|DIR [--platform PLATFORM] [--instance INSTANCE] [--set N] [--database NAME] [--staging-dir DIR] [--preview] [--timeout-ms MS]"},
+            {"summary",QStringLiteral("用工作台读取备份、选择本机实例和新库名、提交恢复并等待核验。不会覆盖同名数据库。")},
+            {"options",QJsonObject{{"--input",QStringLiteral("备份文件或对应平台支持的目录。T3/T6 可选 UFDATA.BA_、原生备份、清单或所在目录。")},
+                {"--platform",QStringLiteral("与 bak inspect 相同。通用 BAK 默认 bak，用友 T3/T6 选 t3，用友 U8 选 u8。")},
+                {"--instance",QStringLiteral("仅限本机。优先默认实例 .，没有默认实例时选唯一的命名实例。")},
+                {"--set",QStringLiteral("指定清单行号。默认选择唯一可恢复项，T3/T6 同一账套跨年度包默认整包恢复。")},
+                {"--database",QStringLiteral("指定新库名。默认用平台推荐名，通用 BAK 使用源库名。多年度包改名单独指定 --set。")},
+                {"--preview",QStringLiteral("只读取清单和目标建议，不提交恢复。")},
+                {"--staging-dir",QStringLiteral("本地 SQL Server 可读的暂存目录，省略沿用工作台配置。")},
+                {"--timeout-ms",QStringLiteral("读取、提交和等待的总预算，默认 600000 毫秒。")}}},
+            {"examples",QJsonArray{".\\LemonWorkToolCli.exe bak recover --platform t3 --input 'D:\\Backup\\UFDATA.BA_'",
+                ".\\LemonWorkToolCli.exe bak recover --platform u8 --input 'D:\\Backup\\U8' --preview",
+                ".\\LemonWorkToolCli.exe bak recover --input 'D:\\Backup\\test.bak' --database Test_Restored"}}},
+        QJsonObject{{"name","db clear"},{"usage","db clear [--confirm TOKEN] [--timeout-ms MS]"},
+            {"summary",QStringLiteral("默认仅预览所有本机 SQL Server 实例的非系统数据库和快照。确认后永久删除清单内数据库，断开连接并回滚未提交事务。不含远程 211。")},
+            {"options",QJsonObject{{"--confirm",QStringLiteral("用户确认预览范围后传入 data.confirm，五分钟内仅可使用一次。清单变化时拒绝执行。")},
+                {"--timeout-ms",QStringLiteral("等待上限，默认 600000 毫秒。超时后先查询任务，勿重复提交。")}}},
+            {"examples",QJsonArray{".\\LemonWorkToolCli.exe db clear --pretty"}}},
+        QJsonObject{{"name","db status"},{"usage","db status [--job-id ID] [--timeout-ms MS]"},
+            {"summary",QStringLiteral("查询当前工作台最近一次本地清库结果和各实例剩余数据库。")},
+            {"options",QJsonObject{{"--job-id",QStringLiteral("限定查询最近任务编号，编号不一致时报错。")},
+                {"--timeout-ms",QStringLiteral("单次查询上限，默认 5000 毫秒。")}}},
+            {"examples",QJsonArray{".\\LemonWorkToolCli.exe db status"}}},
         QJsonObject{{"name", "bak inspect"}, {"usage", "bak inspect --input FILE|DIR [--platform PLATFORM] [--instance INSTANCE] [--staging-dir DIR] [--timeout-ms MS]"},
             {"summary", QStringLiteral("通过后台工作助手读取指定恢复链路的备份清单。")},
             {"options", QJsonObject{{"--input", QStringLiteral("与所选平台匹配的备份文件或目录。通用 BAK 在目录内递归查找 .bak。")},
@@ -806,6 +1028,9 @@ CliResult runDesktopCookieCommand(const CliArguments &args)
 CliResult runToolCommand(const CliArguments &args)
 {
     const QString name = args.positionals().join(' ');
+    if (name == "cloud list" || name == "cloud backup" || name == "cloud delete"
+        || name == "balances catalog" || name == "balances upload" || name == "balances status")
+        return runCloudCommand(args, args.commandPath());
     if (name == "wecom data") return runDataCommand(args);
     if (name == "diagnostics data") return runDiagnostics(args);
     if (name == "wecom editor open") return runEditorCommand(args);
@@ -818,6 +1043,9 @@ CliResult runToolCommand(const CliArguments &args)
     if (name == "packages importing") return runPackagesCommand(args, "packages.importing");
     if (name == "packages upload") return runPackagesCommand(args, "packages.upload");
     if (name == "packages status") return runPackagesCommand(args, "packages.status");
+    if (name == "db clear") return runDatabaseCommand(args,false);
+    if (name == "db status") return runDatabaseCommand(args,true);
+    if (name == "bak recover") return runBakCommand(args, "recover");
     if (name == "bak inspect") return runBakCommand(args, "inspect");
     if (name == "bak restore") return runBakCommand(args, "restore");
     if (name == "bak status") return runBakCommand(args, "status");

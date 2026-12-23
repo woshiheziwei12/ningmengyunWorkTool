@@ -1,4 +1,4 @@
-#include "DiagnosticDownloads.h"
+﻿#include "DiagnosticDownloads.h"
 #include "LemonWorkToolPaths.h"
 #include "LocalToolServer.h"
 #include <QDateTime>
@@ -9,7 +9,8 @@
 #include <QNetworkAccessManager>
 #include <QNetworkCookie>
 #include <QNetworkReply>
-#include <QProcess>
+#include "WecomAttachment.h"
+#include <QMap>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -27,7 +28,13 @@ const QString configFile = "diagnostics-v1.dat";
 
 struct Failure {
     QString code, message;
-    Json json() const { return {{"code",code},{"message",message}}; }
+    Json details;
+    Json json() const {
+        auto result = details;
+        result["code"] = code;
+        result["message"] = message;
+        return result;
+    }
 };
 
 void check(bool ok, const QString &code, const QString &message)
@@ -97,11 +104,12 @@ bool uuid(const QString &id)
 struct Response {
     int status = 0;
     QByteArray body, session;
+    QUrl redirect;
 };
 
 // Isolate console authentication from image hosts and the application's business session.
 Response transfer(QNetworkAccessManager &network, QNetworkRequest request, const QByteArray &body = {},
-                  QSaveFile *file = nullptr, bool image = false)
+                  QSaveFile *file = nullptr, bool image = false, qint64 expected = 0)
 {
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
@@ -112,6 +120,14 @@ Response transfer(QNetworkAccessManager &network, QNetworkRequest request, const
     QEventLoop loop;
     QTimer timeout;
     timeout.setSingleShot(true);
+    QTimer idle;
+    if (file) {
+        timeout.setTimerType(Qt::PreciseTimer);
+        idle.setTimerType(Qt::PreciseTimer);
+        idle.setSingleShot(true);
+        QObject::connect(&idle, &QTimer::timeout, reply.data(), &QNetworkReply::abort);
+        idle.start(DiagnosticDownloads::FileIdleTimeoutMs);
+    }
     QObject::connect(&timeout, &QTimer::timeout, reply.data(), &QNetworkReply::abort);
     QObject::connect(reply.data(), &QNetworkReply::finished, &loop, &QEventLoop::quit);
     Response result;
@@ -122,8 +138,9 @@ Response transfer(QNetworkAccessManager &network, QNetworkRequest request, const
             const auto bytes = reply->read(128 * 1024);
             if (bytes.isEmpty()) break;
             if (file && result.status == 200) {
-                overflow = file->size() + bytes.size() > (image ? 64LL * 1024 * 1024 : 1073741824LL);
+                overflow = file->size() + bytes.size() > (expected > 0 ? expected : image ? 64LL * 1024 * 1024 : 1073741824LL);
                 if (!overflow) diskError = file->write(bytes) != bytes.size();
+                if (!overflow && !diskError && idle.isActive()) idle.start();
                 if (result.body.size() < 16) result.body += bytes.left(16);
             } else {
                 result.body += bytes;
@@ -133,16 +150,19 @@ Response transfer(QNetworkAccessManager &network, QNetworkRequest request, const
         if ((overflow || diskError) && !reply->isFinished()) reply->abort();
     };
     QObject::connect(reply.data(), &QIODevice::readyRead, &loop, drain);
-    timeout.start(file ? 600000 : 45000);
+    timeout.start(file ? DiagnosticDownloads::FileTimeoutMs : 45000);
     if (!reply->isFinished()) loop.exec();
     drain();
     check(!overflow && !diskError, "file_error", QStringLiteral("响应超过大小限制或文件写入失败。"));
-    check(timeout.isActive() && result.status && (result.status >= 400 || reply->error() == QNetworkReply::NoError),
+    check(timeout.isActive() && (!file || idle.isActive()) && result.status && (result.status >= 400 || reply->error() == QNetworkReply::NoError),
           "network_error", QStringLiteral("下载连接超时或中断，请检查网络、HTTPS 证书和服务地址。"));
+    result.redirect = reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl();
     if (result.status == 200 && file) {
         const auto length = reply->header(QNetworkRequest::ContentLengthHeader);
         const auto &b = result.body;
-        bool format = image ? (b.startsWith("\x89PNG\r\n\x1a\n") || b.startsWith("\xff\xd8\xff")
+        bool format = expected > 0 ? (file->size()==expected
+            && !reply->header(QNetworkRequest::ContentTypeHeader).toString().startsWith("text/html",Qt::CaseInsensitive))
+            : image ? (b.startsWith("\x89PNG\r\n\x1a\n") || b.startsWith("\xff\xd8\xff")
             || b.startsWith("GIF8") || (b.startsWith("RIFF") && b.mid(8,4) == "WEBP"))
             : (b.startsWith("PK\x03\x04") && file->size() >= 22 && length.isValid());
         check(format && (!length.isValid() || length.toLongLong() == file->size()),
@@ -241,29 +261,6 @@ public:
 };
 
 
-Json wecom(const QStringList &arguments, const QString &directory = {})
-{
-    QString cli = qEnvironmentVariable("WECOM_CLI_EXE");
-    if (cli.isEmpty()) cli = "D:/app/wecom-cli/node_modules/@wecom/cli/node_modules/@wecom/cli-win32-x64/bin/wecom-cli.exe";
-    if (!QFileInfo::exists(cli)) cli = QStandardPaths::findExecutable("wecom-cli.exe");
-    check(!cli.isEmpty() && QFileInfo(cli).isAbsolute(), "wecom_unavailable", QStringLiteral("请安装企微 CLI 并配置机器人授权。"));
-    QProcess process;
-    process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
-    if (!directory.isEmpty()) process.setWorkingDirectory(directory);
-    process.start(cli, arguments);
-    check(process.waitForStarted(5000), "wecom_unavailable", QStringLiteral("启动企微 CLI 失败。"));
-    if (!process.waitForFinished(directory.isEmpty() ? 60000 : 300000)) {
-        process.kill();
-        process.waitForFinished();
-        throw Failure{"wecom_timeout", QStringLiteral("企微请求超时。")};
-    }
-    const auto data = QJsonDocument::fromJson(process.readAllStandardOutput()).object();
-    check(process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0 && !data.isEmpty()
-          && !data.contains("error") && data["errcode"].toInt() == 0,
-          "wecom_error", QStringLiteral("企微读取失败，请检查机器人登录、表格或附件权限。"));
-    return data;
-}
-
 QString cellText(const QJsonValue &value)
 {
     if (value.isArray()) {
@@ -275,52 +272,203 @@ QString cellText(const QJsonValue &value)
     return value.toVariant().toString();
 }
 
-Json readIssue(const QString &number)
+using PersonalRequest = DiagnosticDownloads::PersonalRequest;
+const QString issueUrl = QStringLiteral("https://doc.weixin.qq.com/smartsheet/s3_Ac8ANgaLAEgCNDyEMc0DMTX6BjDqg?tab=q979lj&viewId=vukaF8");
+
+Json personalRequest(const PersonalRequest &send, Json request)
 {
-    Json condition{{"field_title",QStringLiteral("问题编号")},{"field_type","autonumber"},{"operator","is"},
-        {"number_value",Json{{"value",number.toInt()}}}};
-    Json query{{"docid","s3_Ac8ANgaLAEgCNDyEMc0DMTX6BjDqg"},{"sheet_id","q979lj"},{"type","records"},
-        {"key_type","field_title"},{"limit",2},
-        {"filter_spec",Json{{"conjunction","and"},{"conditions",QJsonArray{condition}}}}};
-    const auto result = wecom({"smartsheet","records","list","--json",
-        QString::fromUtf8(QJsonDocument(query).toJson(QJsonDocument::Compact))});
-    const auto rows = result["records"].toArray();
-    const auto row = rows.at(0).toObject();
-    check(rows.size() == 1 && !result["has_more"].toBool() && result["next_cursor"].toString().isEmpty()
-          && result["total"].toInt(1) == 1 && !row["record_id"].toString().isEmpty()
-          && cellText(row["values"].toObject()[QStringLiteral("问题编号")]) == number,
-          "issue_not_unique", QStringLiteral("原表未唯一匹配该问题编号，请核对编号和权限。"));
-    return row;
+    check(bool(send), "login_required", QStringLiteral("请先在工作台「在线读写」扫码登录企业微信文档。"));
+    request["url"] = issueUrl;
+    const auto result = send(request);
+    check(result["ok"].toBool(), result["code"].toString("wecom_error"),
+          result["message"].toString(QStringLiteral("个人会话读取失败，请检查登录和表格权限。")));
+    check(result["sessionSaved"].toBool(true),"login_required",
+          QStringLiteral("无法保存当前个人文档会话，请在工作台重新登录。"));
+    return result;
 }
 
-QString downloadFile(const Json &item, const QString &folder, int index)
+Json readIssue(const QString &number, const PersonalRequest &send, bool feedbackOnly, bool attachmentsOnly)
+{
+    const auto schema = personalRequest(send, {{"action","schema"}});
+    QMap<QString,QString> names;
+    Json values;
+    QSet<QString> titles;
+    QJsonArray ids;
+    QString numberId;
+    for (const auto &entry : schema["fields"].toArray()) {
+        const auto field = entry.toObject();
+        const auto id = field["id"].toString(), title = field["name"].toString();
+        check(!id.isEmpty() && !title.isEmpty() && !names.contains(id) && !titles.contains(title),
+              "invalid_schema", QStringLiteral("工单列名缺失或重复，请检查智能表格。"));
+        titles.insert(title);
+        if (title.contains(QStringLiteral("密码")) ||
+            (attachmentsOnly && title == QStringLiteral("用户昵称/手机号"))) {
+            values[title] = QJsonValue::Null;
+            continue;
+        }
+        if (feedbackOnly && title != QStringLiteral("问题编号") && title != QStringLiteral("创建时间")
+            && title != QStringLiteral("用户昵称/手机号")) continue;
+        names.insert(id,title);
+        ids.append(id);
+        if (title == QStringLiteral("问题编号")) numberId = id;
+    }
+    check(!numberId.isEmpty(), "access_denied", QStringLiteral("当前个人会话无法读取问题编号列。"));
+    const auto result = personalRequest(send, {{"action","read"},{"fieldIds",ids},{"limit",2},
+        {"minRevision",schema["revision"]},{"match",Json{{"fieldId",numberId},{"text",number}}}});
+    const auto rows = result["records"].toArray();
+    const auto row = rows.size()==1 ? rows.at(0).toObject() : Json{};
+    const auto cells = row["values"].toObject();
+    check(rows.size() == 1 && result["nextOffset"].isNull() && !row["recordId"].toString().isEmpty()
+          && cells[numberId].toObject()["text"].toString() == number,
+          "issue_not_unique", QStringLiteral("当前视图未唯一匹配该问题编号，请核对编号和个人访问权限。"));
+    for (auto it = names.cbegin(); it != names.cend(); ++it) {
+        const auto cell = cells[it.key()].toObject();
+        const auto title = it.value();
+        check(cell.contains("value") || cell.contains("text"),"invalid_response",QStringLiteral("工单单元格缺失。"));
+        auto value = cell["value"];
+        if (title == QStringLiteral("创建时间")) {
+            // The editor may return Unix milliseconds and a display string without seconds.
+            bool numeric = false;
+            auto stamp = value.toVariant().toLongLong(&numeric);
+            if (numeric && stamp >= 1000000000LL && stamp < 10000000000LL) stamp *= 1000;
+            if (numeric && stamp >= 1000000000000LL && stamp < 10000000000000LL)
+                value = QDateTime::fromMSecsSinceEpoch(stamp, Qt::UTC).toOffsetFromUtc(8*3600).toString("yyyy-MM-dd HH:mm:ss");
+            else if (!value.isString()) value = cell["text"];
+        } else if (title == QStringLiteral("用户昵称/手机号") || title == QStringLiteral("问题编号")) {
+            value = cell["text"];
+        }
+        values[title] = value;
+    }
+    return {{"record_id",row["recordId"]},{"values",values}};
+}
+
+QUrl attachmentUrl(const QString &storeId, const QString &name)
+{
+    if (!storeId.startsWith("*ss*")) {
+        const QUrl direct(storeId, QUrl::StrictMode);
+        check(direct.host() != "doc.weixin.qq.com", "invalid_attachment",QStringLiteral("附件缺少有效的存储标识。"));
+        return direct;
+    }
+    check(storeId.size()>4,"invalid_attachment",QStringLiteral("附件存储标识为空。"));
+    const auto docId = QUrl(issueUrl).path().section('/',-1);
+    const QByteArray address = QByteArray("https://doc.weixin.qq.com/webdisk/download?func=10&doc_id=")
+        + QUrl::toPercentEncoding(docId) + "&store_id=" + QUrl::toPercentEncoding(storeId,"*")
+        + "&name=" + QUrl::toPercentEncoding(name);
+    return QUrl::fromEncoded(address, QUrl::StrictMode);
+}
+
+// Public image links stay on the cookie-free transport. Private files use the document peer.
+QNetworkRequest attachmentRequest(const QUrl &url)
+{
+    check(WecomAttachment::secure(url) && url.host()=="wdcdn.qpic.cn",
+          "invalid_attachment",QStringLiteral("图片地址不属于受支持的企微站点。"));
+    return QNetworkRequest(url);
+}
+
+Response downloadAttachment(const QUrl &url, QSaveFile &file, bool image, qint64 expected)
+{
+    QNetworkAccessManager network;
+    auto target = url;
+    if (image)
+        check(url.host()=="wdcdn.qpic.cn","invalid_attachment",QStringLiteral("截图来源不受支持。"));
+    for (int i=0; i<4; ++i) {
+        const auto response = transfer(network,attachmentRequest(target),{},&file,image,expected);
+        if (response.status >= 300 && response.status < 400 && !response.redirect.isEmpty()) {
+            const auto next = target.resolved(response.redirect);
+            check(next.host()=="wdcdn.qpic.cn",
+                  "invalid_attachment",QStringLiteral("附件跳转地址不受支持，请检查个人会话和文件权限。"));
+            target = next;
+            continue;
+        }
+        check(response.status != 401 && response.status != 403, "access_denied",
+              QStringLiteral("个人会话无下载权限或已过期，请检查权限并重新扫码。"));
+        check(response.status==200,"attachment_failed",QStringLiteral("个人会话下载附件失败。"));
+        return response;
+    }
+    throw Failure{"invalid_attachment",QStringLiteral("附件重定向过多。")};
+}
+
+// Some accounting exports are Excel HTML workbooks with an .xls extension.
+// Only inspect the bounded header and tail. Never render or execute the attachment.
+bool excelHtmlWorkbook(QFile &file, const QString &name, const QByteArray &text)
+{
+    if (!name.endsWith(".xls", Qt::CaseInsensitive)
+        || !text.contains("xmlns:x=\"urn:schemas-microsoft-com:office:excel\"")
+        || !text.contains("name=\"progid\" content=\"excel.sheet\"")) return false;
+    const auto prefix = text + file.read(16 * 1024).toLower();
+    if (!prefix.contains("<x:excelworkbook>") || !prefix.contains("<table")
+        || !prefix.contains("<tr") || !prefix.contains("<td")
+        || prefix.contains("<script") || prefix.contains("<form")) return false;
+    if (!file.seek(qMax<qint64>(0, file.size() - 4096))) return false;
+    const auto tail = file.read(4096).trimmed().toLower();
+    return tail.contains("</table>") && tail.endsWith("</html>");
+}
+
+void downloadInBrowser(const PersonalRequest &personal, const QUrl &url, const QString &name,
+                       qint64 expected, const QString &folder, const QString &path)
+{
+    check(WecomAttachment::document(url) || WecomAttachment::fileObject(url, name),
+          "invalid_attachment",QStringLiteral("附件地址或文件名不受支持。"));
+    check(bool(personal),"login_required",QStringLiteral("请先登录企微文档。"));
+    QTemporaryDir staging(QDir(folder).filePath("attachment-XXXXXX"));
+    check(staging.isValid(),"file_error",QStringLiteral("无法创建附件临时目录。"));
+    const auto part = staging.filePath("payload.download");
+    const auto result = personal({{"action","downloadAttachment"},{"address",url.toString(QUrl::FullyEncoded)},
+                                  {"name",name},{"temporaryPath",part},{"expected",double(expected)}});
+    if (!result["ok"].toBool()) {
+        Json details;
+        for (const auto key : {"stage","httpStatus","businessCode"})
+            if (result.contains(key)) details.insert(key,result.value(key));
+        throw Failure{result["code"].toString("attachment_failed"),
+                      result["message"].toString(QStringLiteral("企微附件下载失败。")),details};
+    }
+    QFile file(part);
+    const QFileInfo info(part);
+    check(!info.isSymLink() && info.isFile() && info.size()==expected && file.open(QIODevice::ReadOnly),
+          "invalid_file",QStringLiteral("下载文件不存在或大小与工单不符。"));
+    const auto header = file.read(512);
+    const auto text = header.startsWith("\xef\xbb\xbf") ? header.mid(3).trimmed().toLower() : header.trimmed().toLower();
+    const bool html = text.startsWith("<!doctype html") || text.startsWith("<html");
+    check(!header.isEmpty() && (!html || excelHtmlWorkbook(file, name, text)),
+          "invalid_file",QStringLiteral("附件内容无效，请检查登录状态和文件权限。"));
+    file.close();
+    if (name.endsWith(".zip",Qt::CaseInsensitive))
+        check(header.startsWith("PK\x03\x04") || header.startsWith("PK\x05\x06"),
+              "invalid_file",QStringLiteral("下载结果不是 ZIP 文件。"));
+    check(QFile::rename(part,path),"file_error",QStringLiteral("无法保存企微附件。"));
+}
+
+QString downloadFile(const Json &item, const QString &folder, int index, const PersonalRequest &personal)
 {
     const auto url = item["fileUrl"].toString(), name = item["name"].toString();
-    check(url.startsWith("*ss*") && name == QFileInfo(name).fileName() && !name.isEmpty()
-        && !name.contains(':') && !name.contains('\\') && name != "." && name != "..",
-        "invalid_attachment", QStringLiteral("附件标识或文件名无效。"));
-    QTemporaryDir temp(QDir(folder).filePath("incoming-XXXXXX"));
-    check(temp.isValid(), "file_error", QStringLiteral("无法创建附件暂存目录。"));
-    const auto data = wecom({"smartsheet","files","download","--url",url,"--output-dir",temp.path()}, temp.path());
-    const auto files = QDir(temp.path()).entryInfoList(QDir::Files | QDir::NoSymLinks);
     const auto expected = item["size"].toVariant().toLongLong();
-    check(files.size() == 1 && files.first().size() == expected && expected > 0
-          && !data["file_path"].toString().isEmpty(), "invalid_file", QStringLiteral("附件大小或下载结果与原表不符。"));
+    check(!url.isEmpty() && name == QFileInfo(name).fileName() && !name.isEmpty()
+          && !name.contains(QRegularExpression(QStringLiteral("[\\\\/:*?\"<>|\\x00-\\x1f]")))
+          && !name.endsWith('.') && !name.endsWith(' ') && expected > 0 && expected <= WecomAttachment::MaxBytes,
+          "invalid_attachment",QStringLiteral("附件名称、标识或大小无效（单个文件上限 1 GiB）。"));
     const auto path = QDir(folder).filePath(QString::number(index) + "-" + name);
-    check(QFile::rename(files.first().absoluteFilePath(), path), "file_error", QStringLiteral("无法保存附件。"));
+    const auto address = attachmentUrl(url,name);
+    if (address.host() != "wdcdn.qpic.cn") {
+        downloadInBrowser(personal,address,name,expected,folder,path);
+        return path;
+    }
+    QSaveFile file(path);
+    check(file.open(QIODevice::WriteOnly),"file_error",QStringLiteral("无法写入企微附件。"));
+    const auto result = downloadAttachment(address,file,false,expected);
+    if (name.endsWith(".zip",Qt::CaseInsensitive))
+        check(result.body.startsWith("PK\x03\x04") || result.body.startsWith("PK\x05\x06"),
+              "invalid_file",QStringLiteral("下载结果不是 ZIP 文件。"));
+    check(file.commit(),"file_error",QStringLiteral("无法保存企微附件。"));
     return path;
 }
 
 QString downloadImage(const Json &item, const QString &folder, int index)
 {
-    QUrl url(item["imageUrl"].toString(), QUrl::StrictMode);
-    check(url.isValid() && url.scheme() == "https" && url.host() == "wdcdn.qpic.cn" && url.port(443) == 443
-        && url.userInfo().isEmpty(), "invalid_attachment", QStringLiteral("截图来源不受支持。"));
-    QNetworkAccessManager network;
+    const QUrl url(item["imageUrl"].toString(), QUrl::StrictMode);
     const auto base = QDir(folder).filePath(QString("image-%1").arg(index));
     QSaveFile file(base);
     check(file.open(QIODevice::WriteOnly), "file_error", QStringLiteral("无法写入截图。"));
-    const auto response = transfer(network, QNetworkRequest(url), {}, &file, true);
+    const auto response = downloadAttachment(url,file,true,0);
     check(response.status == 200 && file.commit(), "image_failed", QStringLiteral("截图下载失败。"));
     const auto b = response.body;
     const auto path = base + (b.startsWith("GIF") ? ".gif" : b.startsWith("RIFF") ? ".webp" :
@@ -482,9 +630,9 @@ Json findFeedback(const Json &values, const QString &folder, const QString &sele
     return data;
 }
 
-Json collect(const QString &number, bool attachmentsOnly)
+Json collect(const QString &number, bool attachmentsOnly, const PersonalRequest &personal)
 {
-    auto row = readIssue(number);
+    auto row = readIssue(number,personal,false,attachmentsOnly);
     const auto values = row["values"].toObject();
     const auto folder = newFolder(number);
     Json fields;
@@ -508,7 +656,7 @@ Json collect(const QString &number, bool attachmentsOnly)
             const auto item = entry.toObject();
             ++index;
             try {
-                const auto path = image ? downloadImage(item,folder,index) : downloadFile(item,folder,index);
+                const auto path = image ? downloadImage(item,folder,index) : downloadFile(item,folder,index,personal);
                 files.append(Json{{"field",key},{"path",path},{"bytes",double(QFileInfo(path).size())}});
             } catch (const Failure &e) {
                 auto error = e.json();
@@ -560,7 +708,7 @@ Json DiagnosticDownloads::configure(const QString &origin, const QString &userna
     } catch (const Failure &e) { return Server::error(e.code,e.message); }
 }
 
-Json DiagnosticDownloads::execute(const Json &request, Progress progress)
+Json DiagnosticDownloads::execute(const Json &request, Progress progress, PersonalRequest personal)
 {
     try {
         valid(request["protocolVersion"] == QJsonValue(LocalToolEndpoint::ProtocolVersion));
@@ -570,10 +718,12 @@ Json DiagnosticDownloads::execute(const Json &request, Progress progress)
         if (action == "status" && scope.isEmpty()) return Server::success({{"configured",!loadConfig().isEmpty()}});
         if (action == "list") return Server::success(listDaily(scope));
         if (action == "batch") return Server::success(downloadBatch(scope,progress));
+        if ((action=="issue" || action=="manual") && scope.contains("number") && scope.contains("personalOnly"))
+            valid(scope.take("personalOnly").toBool());
         if (action == "issue") {
             const auto number = scope.take("number").toString();
             valid(validNumber(number) && (scope.isEmpty() || (scope.size() == 1 && scope.value("attachmentsOnly").isBool())));
-            return Server::success(collect(number,scope.value("attachmentsOnly").toBool()));
+            return Server::success(collect(number,scope.value("attachmentsOnly").toBool(),personal));
         }
         if (action == "manual") {
             if (scope.contains("fileName")) {
@@ -585,7 +735,7 @@ Json DiagnosticDownloads::execute(const Json &request, Progress progress)
             const auto mobile = scope.take("mobile");
             valid(scope.isEmpty() && validNumber(number) && (selected.isUndefined() || validPackage(selected.toString()))
                 && (mobile.isUndefined() || QRegularExpression("\\A[0-9]{11}\\z").match(mobile.toString()).hasMatch()));
-            const auto row = readIssue(number);
+            const auto row = readIssue(number,personal,true,false);
             auto feedback = findFeedback(row["values"].toObject(), newFolder(number),selected.toString(),mobile.toString());
             feedback["number"] = number;
             feedback["recordId"] = row["record_id"];

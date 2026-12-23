@@ -19,6 +19,12 @@ win32-msvc:QMAKE_CXXFLAGS += /utf-8
 win32-msvc:DEFINES += _SILENCE_STDEXT_ARR_ITERS_DEPRECATION_WARNING
 
 SOURCES += ../QtWidgetsApplication1/Common/subjectbalancefiles.cpp \
+    ../QtWidgetsApplication1/Common/CloudCommands.cpp \
+    ../QtWidgetsApplication1/Common/LocalToolServer.cpp \
+    ../QtWidgetsApplication1/Common/importpackagehistory.cpp \
+    ../QtWidgetsApplication1/Common/logger.cpp \
+    ../LemonWorkToolCli/accountsetservice.cpp \
+    ../LemonWorkToolCli/backupservice.cpp \
     ../LemonWorkToolCli/networkutils.cpp \
     ../QtWidgetsApplication1/startupwindow.cpp \
     ../QtWidgetsApplication1/pwdloginwidget.cpp \

@@ -27,13 +27,11 @@ protected:
     void mouseMoveEvent(QMouseEvent *event);
     void mouseReleaseEvent(QMouseEvent *event);
     void keyPressEvent(QKeyEvent *event);
-    void closeEvent(QCloseEvent *event);
 
 private slots:
     void on_btnMin_clicked();
     void on_btnExit_clicked();
     void on_btnRegistor_clicked();
-    void on_login_success();
 
 private:
 

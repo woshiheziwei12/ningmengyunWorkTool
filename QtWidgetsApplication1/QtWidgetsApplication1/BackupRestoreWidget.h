@@ -10,13 +10,13 @@ class BackupRestoreWidget : public QWidget
 public:
     explicit BackupRestoreWidget(QWidget* parent = nullptr);
     void selectSoftware(int legacyFunctionId);
+    bool isBusy() const;
 signals:
     void backToMain();
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 private:
     void changeSoftware();
-    bool isBusy() const;
     QComboBox* m_software;
     QVBoxLayout* m_layout;
     QWidget* m_page = nullptr;

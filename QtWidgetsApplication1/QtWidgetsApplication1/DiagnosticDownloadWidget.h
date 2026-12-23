@@ -2,6 +2,7 @@
 #include "Common/LocalToolServer.h"
 #include <QWidget>
 
+class WecomBrowser;
 class QDateEdit;
 class QLineEdit;
 class QTableWidget;
@@ -15,6 +16,7 @@ class DiagnosticDownloadWidget : public QWidget
 {
 public:
     explicit DiagnosticDownloadWidget(QWidget *parent = nullptr);
+    std::function<WecomBrowser *()> createDocumentPeer;
     void dispatch(const QJsonObject &request, LocalToolServer::Reply reply);
 
 private:

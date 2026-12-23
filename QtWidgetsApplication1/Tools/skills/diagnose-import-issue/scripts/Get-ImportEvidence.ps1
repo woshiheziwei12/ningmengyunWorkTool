@@ -20,10 +20,10 @@ $ErrorActionPreference = 'Stop'
 $cli = 'D:\learnspace\ningmengyunWorkTool\QtWidgetsApplication1\Release\LemonWorkToolCli.exe'
 if (!(Test-Path -LiteralPath $cli -PathType Leaf)) { throw '未找到工作台 CLI，请核对安装位置。' }
 $request = switch ($PSCmdlet.ParameterSetName) {
-    Issue   { @{ action='issue'; number=$Number; attachmentsOnly=$true } }
+    Issue   { @{ action='issue'; number=$Number; attachmentsOnly=$true; personalOnly=$true } }
     ByName  { @{ action='manual'; fileName=$FileName } }
     Manual  {
-        $query = @{ action='manual'; number=$Number }
+        $query = @{ action='manual'; number=$Number; personalOnly=$true }
         if ($PackageId) { $query.packageId = $PackageId }
         if ($Mobile) { $query.mobile = $Mobile }
         $query

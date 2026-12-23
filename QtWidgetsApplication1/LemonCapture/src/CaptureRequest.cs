@@ -35,6 +35,11 @@ namespace LemonCapture
         readonly Process desktop;
         readonly string pipeName;
         internal event Action RestoreRequested;
+        internal event Action<string> ExportFilteredRequested;
+        internal Task ReportExport(string ticket,string id,int count)
+        {
+            return Send(new {protocolVersion=1,action="filtered-result",ticket,id,count});
+        }
         internal DesktopLink(Process desktop,string pipeName)
         {
             this.desktop=desktop;
@@ -95,6 +100,8 @@ namespace LemonCapture
                 if(!(answer["ok"] is true)) return null;
                 var data=(Dictionary<string,object>)answer["data"];
                 if(data.TryGetValue("restore",out object restore) && restore is true) RestoreRequested?.Invoke();
+                if(data.TryGetValue("exportFiltered",out object ticket) && Guid.TryParseExact(ticket as string,"N",out Guid parsed))
+                    ExportFilteredRequested?.Invoke(parsed.ToString("N"));
                 return data;
             }
         }
@@ -127,7 +134,7 @@ namespace LemonCapture
         }
         internal static string Serialize(Record[] data)
         {
-            return new JavaScriptSerializer {MaxJsonLength=64*1024*1024}.Serialize(data);
+            return new JavaScriptSerializer {MaxJsonLength=CaptureLimits.ExportJson}.Serialize(data);
         }
         internal static void Prepare(string folder)
         {
@@ -142,10 +149,14 @@ namespace LemonCapture
             string name="manual-"+Guid.NewGuid().ToString("N");
             string path=Path.Combine(folder,name+".json");
             string temp=Path.Combine(folder,Guid.NewGuid().ToString("N")+".tmp");
-            using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
-            using(var writer=new StreamWriter(stream,new UTF8Encoding(false))) writer.Write(json);
-            try {File.Move(temp,path);}
-            finally {if(File.Exists(temp)) File.Delete(temp);}
+            bool created=false;
+            try {
+                using(var stream=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                    created=true;
+                    using(var writer=new StreamWriter(stream,new UTF8Encoding(false))) writer.Write(json);
+                }
+                File.Move(temp,path);
+            } finally {if(created && File.Exists(temp)) File.Delete(temp);}
             return path;
         }
     }
@@ -156,7 +167,7 @@ namespace LemonCapture
         readonly string temp;
         readonly string path;
         readonly StreamWriter output;
-        readonly JavaScriptSerializer serializer=new JavaScriptSerializer {MaxJsonLength=4*1024*1024};
+        readonly JavaScriptSerializer serializer=new JavaScriptSerializer {MaxJsonLength=CaptureLimits.RecordJson};
         internal int Count {get;private set;}
         bool committed;
         internal AssistedArchive(string folder,string id)

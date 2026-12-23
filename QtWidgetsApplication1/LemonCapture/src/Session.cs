@@ -121,7 +121,7 @@ namespace LemonCapture
             if(!line.StartsWith("ENTRY ",StringComparison.Ordinal)) return;
             if(Pending.Count>=100) { Warning="界面繁忙，已跳过部分记录。"; return; }
             try {
-                var parser=new JavaScriptSerializer {MaxJsonLength=4*1024*1024};
+                var parser=new JavaScriptSerializer {MaxJsonLength=CaptureLimits.RecordJson};
                 var item=Har.Parse(parser.DeserializeObject(line.Substring(6)),pid);
                 if(network!=null)
                     item.Note="窗口 PID "+pid+"，网络服务 PID "+network.Id+"。记录可能来自此实例的其他标签页。";
