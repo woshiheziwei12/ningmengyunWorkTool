@@ -20,6 +20,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QScreen>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QStandardPaths>
@@ -116,11 +117,17 @@ WecomDocumentWidget::WecomDocumentWidget(QWidget *parent, const QString &catalog
     m_tabs = new QTabWidget(this); m_tabs->setObjectName("wecomSheetTabs"); m_tabs->setMinimumHeight(360); layout->addWidget(m_tabs, 1);
 
     m_loginDialog = new SessionDialog(this); m_loginDialog->setWindowTitle(QStringLiteral("企业微信文档 · 扫码登录"));
+    m_loginDialog->setObjectName("wecomBrowserDialog");
+    m_loginDialog->setWindowFlags((m_loginDialog->windowFlags() & ~Qt::WindowContextHelpButtonHint) | Qt::WindowMaximizeButtonHint);
+    m_loginDialog->setSizeGripEnabled(true);
     m_loginDialog->setWindowModality(Qt::WindowModal); m_loginDialog->resize(1000, 720);
     auto *loginLayout = new QVBoxLayout(m_loginDialog);
     m_browserHelp = new QLabel(QStringLiteral("请在企业微信官方页面完成扫码。识别到目标文档后窗口会自动关闭。"), m_loginDialog);
     m_browserHelp->setWordWrap(true); loginLayout->addWidget(m_browserHelp);
-    m_browser = new WecomBrowser(m_loginDialog); loginLayout->addWidget(m_browser, 1);
+    m_browser = new WecomBrowser(m_loginDialog);
+    m_browser->setObjectName("wecomBrowserViewport");
+    m_browser->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    loginLayout->addWidget(m_browser, 1);
     auto *sessionStatus = new QLabel(m_browser->hasSavedSession()
         ? QStringLiteral("发现本地登录记录，获取数据时会验证是否有效。")
         : QStringLiteral("首次扫码后自动加密保存登录；重开可复用，授权有效期由企业微信决定。"), this);
@@ -139,6 +146,8 @@ WecomDocumentWidget::WecomDocumentWidget(QWidget *parent, const QString &catalog
         setProperty("sessionBusyWecomEditor", false);
         m_loginDialog->setWindowTitle(QStringLiteral("企业微信文档 · 扫码登录"));
         m_browserHelp->setText(QStringLiteral("请在企业微信官方页面完成扫码。识别到目标文档后窗口会自动关闭。"));
+        m_loginDialog->setWindowState(Qt::WindowNoState);
+        m_loginDialog->resize(1000, 720);
     });
     auto *sessionTimer = new QTimer(this);
     sessionTimer->setInterval(5000);
@@ -234,7 +243,13 @@ void WecomDocumentWidget::openEditor(const QUrl &url)
     setProperty("sessionBusyWecomEditor", true);
     m_loginDialog->setWindowTitle(QStringLiteral("企业微信文档 · 在线读写"));
     m_browserHelp->setText(QStringLiteral("在官方页面完成扫码或验证，登录记录会自动保存并供其他文档复用。关闭前请确认文档已保存。"));
+    if (const auto *screen = QGuiApplication::screenAt(mapToGlobal(rect().center()))) {
+        const QRect available = screen->availableGeometry();
+        m_loginDialog->resize(available.size() * 0.9);
+        m_loginDialog->move(available.center() - QPoint(m_loginDialog->width() / 2, m_loginDialog->height() / 2));
+    }
     m_loginDialog->show();
+    m_loginDialog->layout()->activate();
     m_loginDialog->raise();
     m_loginDialog->activateWindow();
     m_browser->navigate(url);

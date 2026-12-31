@@ -135,15 +135,16 @@ $link | .\LemonWorkToolCli.exe wecom editor open --url-stdin
 
 ### `wecom data`
 
-使用本人企微会话按 JSON 请求读取智能表格结构、分页读取记录或批量修改字段。写入后在独立页面重新读取核验。
+按文档链接读取或追加企业微信正文，也可查询智能表格结构、读写记录。正文使用企业微信官方 CLI 授权，智能表格使用桌面文档会话。
 
 `wecom data (--input REQUEST.json | --input -) [--pipe-only]`
 
-- `--input` UTF-8 JSON 文件或 -（标准输入）。包含 url、action（schema、read 或 write）和对应参数。
-- `--pipe-only` 仅连接运行中的桌面管道，跳过 CLI 图形界面初始化；工作台不在线时直接返回 TOOL_NOT_RUNNING。
+- `--input` UTF-8 JSON 文件或 -（标准输入）。正文支持 read 和 append，智能表格支持 schema、read 和 write。
+- `--pipe-only` 智能表格仅连接运行中的桌面管道，跳过 CLI 图形界面初始化。工作台不在线时返回 TOOL_NOT_RUNNING。
 
 ```powershell
 .\LemonWorkToolCli.exe wecom data --input request.json
+$request | .\LemonWorkToolCli.exe wecom data --input -
 ```
 
 ### `wecom status`
@@ -244,14 +245,31 @@ LemonWorkToolCli.exe packages convert-counterparties --input AccountSet.json --o
 .\LemonWorkToolCli.exe packages importing --http-env Dev2
 ```
 
+### `packages inspect`
+
+离线核验账套 ZIP、附件归属、原件及摘要。不登录、不上传，complete 表示是否齐全。
+
+`packages inspect --http-env Pro|Dev2 --input FILE [--attachment-root DIR] [--timeout-ms MS]`
+
+- `--attachment-root` AttachmentMigration 根目录，省略时在 ZIP 同级或上一级查找。
+- `--http-env` 计划使用的环境，仅作标记。
+- `--input` 本地财务 ZIP。
+- `--timeout-ms` 默认 310000 毫秒。
+
+```powershell
+.\LemonWorkToolCli.exe packages inspect --http-env Dev2 --input 'D:\ImportPackages\账套.zip' --attachment-root 'D:\AttachmentMigration'
+```
+
 ### `packages upload`
 
 用后台工作助手的当前登录会话提交专业版账套 ZIP，返回导入任务 ID。
 
-`packages upload --http-env Pro|Dev2 --input FILE [--expected-importer ADDRESS] [--timeout-ms MS] [--as-name NAME] [--as-id ID] [--zip-file-name NAME] [--edition professional]`
+`packages upload --http-env Pro|Dev2 --input FILE [--attachment-root DIR] [--allow-partial-attachments] [--expected-importer ADDRESS] [--timeout-ms MS] [--as-name NAME] [--as-id ID] [--zip-file-name NAME] [--edition professional]`
 
+- `--allow-partial-attachments` 明确允许只上传有原件的部分，须同时指定附件根目录。
 - `--as-id` 账套标识，用于业务日志。
 - `--as-name` 账套名称，默认 ZIP 文件名。
+- `--attachment-root` 同时上传附件，指定 AttachmentMigration 根目录。
 - `--edition` 可省略，支持 pro 或 professional。
 - `--expected-importer` packages target 返回的完整地址。实际地址变化时拒绝上传。
 - `--http-env` 必填。Pro 为正式环境，Dev2 为测试环境，须与工具当前登录环境一致。
@@ -417,6 +435,125 @@ LemonWorkToolCli.exe packages convert-counterparties --input AccountSet.json --o
 .\LemonWorkToolCli.exe access convert --input 'D:\input\batch' --output-dir 'D:\output' --no-recursive
 ```
 
+### `attachments find`
+
+按账套搜索当前账号历史，指定 --root 时仅查本机 ImportResults。
+
+`attachments find --http-env Pro|Dev2 [--product acc|aa|pro|proaa] [--match TEXT] [--root DIR]`
+
+- `--http-env` 必填，必须与当前工作台环境一致。
+- `--match` 账套名称片段、编号或导入 ID。
+- `--product` 默认自动定位，历史查询默认 pro。
+- `--root` 包含 ImportResults 的本地部署目录。
+
+```powershell
+.\LemonWorkToolCli.exe attachments find --http-env Dev2 --match 示例
+```
+
+### `attachments detect`
+
+校验导入 ID 并定位产品、任务和目标账套。
+
+`attachments detect --http-env Pro|Dev2 [--product acc|aa|pro|proaa] --import-id ID`
+
+- `--http-env` 必填，必须与当前工作台环境一致。
+- `--import-id` 原导入记录的 GUID。
+- `--product` 默认自动定位，历史查询默认 pro。
+
+```powershell
+.\LemonWorkToolCli.exe attachments detect --http-env Dev2 --import-id 00000000-0000-0000-0000-000000000001
+```
+
+### `attachments inspect`
+
+查询清单、缺件、可补传数量及本机请求记录。
+
+`attachments inspect --http-env Pro|Dev2 [--product acc|aa|pro|proaa] --import-id ID`
+
+- `--http-env` 必填，必须与当前工作台环境一致。
+- `--import-id` 原导入记录的 GUID。
+- `--product` 默认自动定位，历史查询默认 pro。
+
+```powershell
+.\LemonWorkToolCli.exe attachments inspect --http-env Dev2 --import-id 00000000-0000-0000-0000-000000000001
+```
+
+### `attachments documents`
+
+列出可关联单据，可用 --query 指定业务条件 JSON 文件。
+
+`attachments documents --http-env Pro|Dev2 [--product acc|aa|pro|proaa] --import-id ID [--query FILE]`
+
+- `--http-env` 必填，必须与当前工作台环境一致。
+- `--import-id` 原导入记录的 GUID。
+- `--product` 默认自动定位，历史查询默认 pro。
+- `--query` 单据条件 JSON。
+
+```powershell
+.\LemonWorkToolCli.exe attachments documents --http-env Dev2 --import-id 00000000-0000-0000-0000-000000000001
+```
+
+### `attachments export`
+
+导出原附件清单至新文件，不覆盖已有文件。
+
+`attachments export --http-env Pro|Dev2 [--product acc|aa|pro|proaa] --import-id ID --output FILE`
+
+- `--http-env` 必填，必须与当前工作台环境一致。
+- `--import-id` 原导入记录的 GUID。
+- `--output` 新建的 JSON 清单文件。
+- `--product` 默认自动定位，历史查询默认 pro。
+
+```powershell
+.\LemonWorkToolCli.exe attachments export --http-env Dev2 --import-id 00000000-0000-0000-0000-000000000001 --output manifest.json
+```
+
+### `attachments preview`
+
+只比较补传计划，返回变更和确认指纹 review，不上传文件。
+
+`attachments preview --http-env Pro|Dev2 [--product acc|aa|pro|proaa] --import-id ID --plan FILE`
+
+- `--http-env` 必填，必须与当前工作台环境一致。
+- `--import-id` 原导入记录的 GUID。
+- `--plan` 本机补传计划 JSON 文件。
+- `--product` 默认自动定位，历史查询默认 pro。
+
+```powershell
+.\LemonWorkToolCli.exe attachments preview --http-env Dev2 --import-id 00000000-0000-0000-0000-000000000001 --plan retry.json
+```
+
+### `attachments apply`
+
+再次比对后执行补传。超时先查原请求，禁止盲目重试。
+
+`attachments apply --http-env Pro|Dev2 [--product acc|aa|pro|proaa] --import-id ID --plan FILE --review HASH`
+
+- `--http-env` 必填，必须与当前工作台环境一致。
+- `--import-id` 原导入记录的 GUID。
+- `--plan` 本机补传计划 JSON 文件。
+- `--product` 默认自动定位，历史查询默认 pro。
+- `--review` 本次 preview 返回的 review。
+
+```powershell
+.\LemonWorkToolCli.exe attachments apply --http-env Dev2 --import-id 00000000-0000-0000-0000-000000000001 --plan retry.json --review $preview.data.review
+```
+
+### `attachments status`
+
+核对提交、入档及剩余缺件，以 confirmed 为准。
+
+`attachments status --http-env Pro|Dev2 [--product acc|aa|pro|proaa] --import-id ID --request-id ID`
+
+- `--http-env` 必填，必须与当前工作台环境一致。
+- `--import-id` 原导入记录的 GUID。
+- `--product` 默认自动定位，历史查询默认 pro。
+- `--request-id` 补传请求 GUID，与 CLI 日志编号不同。
+
+```powershell
+.\LemonWorkToolCli.exe attachments status --http-env Dev2 --import-id 00000000-0000-0000-0000-000000000001 --request-id 00000000-0000-0000-0000-000000000002
+```
+
 <!-- END CLI REFERENCE -->
 
 ## AI 调用云端账套和科目余额表
@@ -533,7 +670,10 @@ if ($list.ok -and $item.Count -eq 1) {
 
 ## 企业微信数据接口
 
-AI 可直接调用 `wecom data --input request.json`，也可以把同一份 UTF-8 JSON 通过标准输入传给 `wecom data --input -`。任意智能表格链接均按本人会话访问。先用 `schema` 了解字段，用 `read` 获取记录 ID，后续可直接用已知 ID 提交 `write`。文档不需要提前保存到清单。详见[请求示例和返回值](wecom-document-reader.md)。
+用 `wecom data --input request.json` 读取 UTF-8 文件，或用 `wecom data --input -` 从标准输入传入同样的 JSON。结果是标准输出中的 JSON。链接可以直接传入。
+
+- 企业微信正文链接 `https://doc.weixin.qq.com/doc/…` 使用 `read` 读取 Markdown 或纯文本，使用 `append` 在文末追加纯文本。工作助手退出后也能调用。首次使用需单独配置企业微信官方 CLI 的授权。详见[正文请求示例和授权配置](wecom-document-reader.md#通过-cli-读写正文文档)。
+- 智能表格使用原企业微信网页会话。先用 `schema` 了解字段，用 `read` 获取记录 ID，再用已知 ID 提交 `write`。详见[智能表格请求示例](wecom-document-reader.md#ai-按记录和字段读写智能表格)。
 
 ## 企业微信调用流程
 
@@ -578,6 +718,89 @@ CLI 可单独运行。默认恢复模式由同目录的 `LemonJetRecovery.exe` �
 ```powershell
 (Read-Host '账套密码' -MaskInput) | .\LemonWorkToolCli.exe access convert --input 'D:\input\sample.ais' --output-dir 'D:\output' --mode access2003 --password-stdin
 ```
+
+## 已导入账套的附件补传
+
+进入工作台的「云端账套 → 附件补传」，也可从「上传专业版账套」选中一条导入记录后点击「附件补传」，顶栏返回键回到进入前的页面。需要工作助手已登录并具有内部补传权限，可以最小化到托盘。沿用附件组件的 .NET 8 x64 运行时。Pro 是正式环境，Dev2 是测试环境。该功能只维护已有导入任务的附件，不上传财务 ZIP。
+
+### 定位和预览
+
+```powershell
+$cli = '.\LemonWorkToolCli.exe'
+& $cli attachments find --http-env Dev2 --match '账套名称片段'
+& $cli attachments find --http-env Dev2 --root 'D:\导账工具\deploy' --match '账套名称片段'
+$id = '00000000-0000-4000-8000-000000000001'  # 替换为原 ImportID
+& $cli attachments detect --http-env Dev2 --import-id $id
+& $cli attachments inspect --http-env Dev2 --import-id $id
+& $cli attachments export --http-env Dev2 --import-id $id --output .\manifest.json
+& $cli attachments documents --http-env Dev2 --import-id $id --query .\voucher.json
+$preview = & $cli attachments preview --http-env Dev2 --import-id $id --plan .\retry.json | ConvertFrom-Json
+$preview.data | ConvertTo-Json -Depth 12
+```
+
+- 直接使用原 ImportID 可以跨电脑定位。在线 find 只查当前账号指定产品的历史，默认 pro，最多 100 页，每页 100 条。指定 root 时只读该目录的 ImportResults，不代表已验证环境。记录里的名称或编号仅用于寻找候选，最终核对 detect 返回的 environment、product、importId、taskId、asId。重名或多产品命中时手动指定正确记录和 `--product`。
+- inspect 的 Files 为原清单，outstanding 为未完成项。只有 Eligible 为 true 且 Disposition 为 Missing 的原件可按 AttachmentKey 补齐。只想补缺时，可在导出的 JSON 中给选中的 Files 行补充 LocalFile，再将完整文件作为计划。保留原名称、关联和清单版本，不允许覆盖已入档文件。
+- documents 省略 query 则列出单据。voucher.json 示例为 `{"type":"Voucher","date":"2024-01-31","group":"记","number":"003"}`。仅唯一匹配可用。支持的 type 有 Voucher、Invoice、Journal、Asset、Salary。side 可选 source 或 target。
+- preview 只读原件并请求服务端比对，需联网，不建立补传轮次。GUI 选中外部计划时只使用该计划。计划中相对路径基于 JSON 所在目录，缓存原件相对于缓存根目录。禁止网络路径和目录跳转。
+
+retry.json 示例，删除不需要的条目并替换示例中的编号和路径。env 可用 test 或 prod，目标已知时可附加 asId、taskId、product、importId 或本机导入结果文件 result 作一致性校验。
+
+```json
+{
+  "env": "test",
+  "items": [
+    {"path": "原件.pdf", "attachmentKey": "原缺件编号"},
+    {"path": "凭证.pdf", "name": "记003.pdf", "voucher": {"date": "2024-01-31", "group": "记", "number": "003"}},
+    {"path": "发票.pdf", "invoice": {"number": "00123456"}},
+    {"path": "回单.pdf", "journal": {"number": "2-003-20240131-7"}},
+    {"path": "资产.pdf", "asset": {"number": "FA001", "period": "2024-01"}},
+    {"path": "工资.xlsx", "salary": {"period": "2024-01"}}
+  ]
+}
+```
+
+可单独使用 `{"cache":{"root":"D:/导账工具/AttachmentMigration","keys":["原缺件编号"]}}`，也可与 items 并列。核对 imports/{importId}/manifest.json 的任务、文件名和单据归属。单份原件上限 128 MiB，完整清单最多 10 万件，请求 JSON 上限 32 MiB，单次最多新增 500 件。新增附件的名称和单据可在提交前调整。数字编号建议用字符串保留前导零。发票可加 code、date、direction（Purchase/Sales），资产可加 kind（Fixed/Intangible/Deferred），工资可加 batch、line。日记账可改用 date、receipt 及 kind、account、line。在 documents 查询日记账时使用拆开的字段。
+
+### 提交与查验
+
+**下面的 apply 会实际补传。** 先检查 preview.ok 和 data.changes，逐项核对环境、目标账套、文件路径及单据归属。执行时重新核对 review，文件或目标改变后必须重新预览。
+
+```powershell
+if (!$preview.ok -or !$preview.data.review) { throw '缺少有效预览' }
+$sent = & $cli attachments apply --http-env Dev2 --import-id $id --plan .\retry.json --review $preview.data.review | ConvertFrom-Json
+$rid = if ($sent.ok) { $sent.data.requestId } else { $sent.error.details.requestId }
+if ($rid) { & $cli attachments status --http-env Dev2 --import-id $id --request-id $rid }
+```
+
+- 顶层 requestId 是 CLI 调用编号。补传使用 data.requestId 或 error.details.requestId。工作台等待上限 600 秒，超时不代表取消，优先用 inspect 的 requests 找回本机最近 50 条请求，再用 status 查询。请勿重复提交。
+- ok 代表操作有返回，confirmed 代表同轮结案。保留本机请求记录时可用 verifiedAll 核对所选文件是否均在真实记账模式下入档并关联成功。remaining 在预览阶段为未选数量，入档核验后为当前剩余未完成数量。核对 taskResult 和 items，区分本次结果和账套整体结果。
+- 本机命名管道服务名为 `Attachments`，沿用 LocalToolEndpoint 和同一 Windows 用户限制。每个连接传一行 UTF-8 JSON。示例为 `{"protocolVersion":1,"action":"inspect","environment":"Dev2","importId":"00000000-0000-4000-8000-000000000001"}`。action 对应 8 个子命令，使用 product、match、root、importId、requestId、plan、review 同名业务参数。root 和 plan 给绝对路径，query 传 JSON 对象。export 通过管道返回清单，由 CLI 在调用端新建文件。工作台负责认证，禁止在请求中拼接登录信息或自行指定服务器地址。
+
+## 专业版账套与附件
+
+**先离线检查**。桌面端和 CLI 目录需保留随构建生成的 `PackageAttachments.exe`、同名 DLL、deps.json 和 runtimeconfig.json，机器需安装 .NET 8 x64 运行时。检查无需登录，`--http-env` 仅标记计划环境。下面这条命令不会上传。
+
+```powershell
+.\LemonWorkToolCli.exe packages inspect --http-env Dev2 --input 'D:\ImportPackages\账套.zip' --attachment-root 'D:\AttachmentMigration'
+```
+
+- 指向整个 `AttachmentMigration` 目录。省略检查命令的目录参数时，先查 ZIP 同级，再查父级。压缩包须含启用附件的唯一 AccountSet.json。用原 TaskId 找 imports 清单或 tasks（含 done-）分页。按业务类型与单据 ID 核对归属，读取 accounts 原件、managed-content 和 packages 分批 ZIP。只接受有下载校验记录且大小、SHA-256 一致的文件，允许同任务已验证的同内容副本。
+- 返回 `total`、`available`、`missing`、`reused`、`discovery`、`complete`、`missingItems`（前 30 个）和校验指纹。检查命令成功只代表检查完成，自动化应检查 `data.complete`。完整缺失明细可从界面导出。没有原任务 ID 或可靠归属时，拒绝按文件名猜测。
+- 在原上传页勾选“同时上传附件”后，选择或拖入 ZIP 仅预检查。确认目录、数量和目标套餐后再点击“开始上传”。缺件或原始采集未完成时默认停止。明确勾选“允许缺件”可上传剩余有效原件，至少需有一份可用，归属冲突不可跳过。
+
+**提交会在目标环境创建账套**。以下命令要求已登录的工作助手，继续使用当前账号和套餐。附件上传仅使用当前环境的专业版主地址，防止财务包与附件跨环境提交。上传命令只有指定 `--attachment-root` 才启用附件。缺件时显式添加 `--allow-partial-attachments` 才允许提交。
+
+```powershell
+.\LemonWorkToolCli.exe packages upload --http-env Dev2 --input 'D:\ImportPackages\账套.zip' --attachment-root 'D:\AttachmentMigration' --expected-importer 'https://proimportertest2.ningmengyun.com'
+.\LemonWorkToolCli.exe packages status --http-env Dev2 --import-id '实际返回的导入ID' --wait
+```
+
+- 使用新的附件任务 ID，原财务包和缓存保持不变。上传返回 `importId`、`taskId`、`summary`、`received`。accepted 仅表示财务受理及附件收件。查询返回 `financialStatus` 和 `attachments`，核对 `AccountingMode=Real`、`ResultConfirmed=true`、`Status=Succeeded` 和完成数量。模拟记账不计为完整成功。
+- 上传的整包回执先于单件结果。成员仍为 Pending 时自动轮询原批次，全部 Accepted 后继续。编号或数量不匹配、拒收、未知状态及等待超时均停止。
+- 附件预检的 `contentKinds` 按类型统计。原任务已清理时仍读取历史清单和缓存索引的类型，保留动态 Excel 的 `ApiDerivedWorkbook`。类型冲突时停止，所有来源均缺失时按旧格式使用 `Original`。
+- 每批回执轮询预算为 180 秒，已发出的网络请求可能延长实际等待。`error.details` 中的 `confirmedBatches` 表示已确认批次数，`batchNumber` 从 1 开始，`waitingBatch` 和 `waitingAttempt` 定位待查批次和尝试，`pendingMembers` 为最近观察到的待确认件数，空值表示未知。续传优先查询该批回执，不重发该批内容。`financePending=true` 表示财务响应未确认，需核对历史，禁止重导。财务明确拒绝时允许修正后用原参数重试。批次上传遇到 5xx 或超时先核查原回执。
+- `ATTACHMENT_INCOMPLETE` 时检查 `error.details.importId` 和任务历史。中断后保持同一环境、登录人、套餐、导账地址、ZIP 及附件内容，重试未完成任务会复用原任务 ID 和已确认批次。已完成后再次上传会创建新任务。超时、关轮结果不明或会话失效时先查询原记录，切勿换包重复提交。
+- 本机同用户管道 `Packages` 使用现有一行 UTF-8 JSON 协议。检查示例为 `{"protocolVersion":1,"action":"inspect","environment":"Dev2","input":"D:/ImportPackages/账套.zip","attachmentRoot":"D:/AttachmentMigration"}`。提交使用 `action=upload`，可加 `allowPartialAttachments` 布尔值及 `expectedImporter`。查询使用 `action=status` 和 `importId`。通过管道检查时要求桌面登录环境匹配。管道只传路径和结果。
 
 ## 专业版账套 ZIP 上传
 

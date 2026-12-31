@@ -760,6 +760,18 @@ int main(int argc,char **argv) {
     WecomDocumentWidget widget; widget.resize(1000,650); widget.setAttribute(Qt::WA_DontShowOnScreen); widget.show(); app.processEvents();
     require(widget.findChild<QPushButton*>("btnWecomRead") && widget.findChild<QPushButton*>("btnWecomLogin"),"page actions exist");
     require(!widget.findChild<QPushButton*>("btnWecomExport")->isEnabled(),"export unavailable before read");
+    auto *editor = widget.findChild<QDialog*>("wecomBrowserDialog");
+    auto *viewport = editor ? editor->findChild<WecomBrowser*>("wecomBrowserViewport") : nullptr;
+    require(viewport && editor->windowFlags().testFlag(Qt::WindowMaximizeButtonHint), "editor provides a maximize button");
+    editor->setAttribute(Qt::WA_DontShowOnScreen);
+    editor->resize(780, 580);
+    editor->show();
+    app.processEvents();
+    const QSize originalViewport = viewport->size();
+    editor->resize(editor->size() + QSize(150, 100));
+    app.processEvents();
+    require(viewport->size() == originalViewport + QSize(150, 100), "editor viewport grows with the window on both axes");
+    editor->hide();
     if (arguments.contains("--check-packaged-catalog")) {
         const QString standup = QStringLiteral("2026-运营支持组站会总结表");
         auto *selector = widget.findChild<QComboBox*>("wecomDocumentSelector");

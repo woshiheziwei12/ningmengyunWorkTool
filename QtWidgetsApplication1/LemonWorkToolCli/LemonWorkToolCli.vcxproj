@@ -178,4 +178,5 @@
     <Copy SourceFiles="$(MSBuildProjectDirectory)\..\QtWidgetsApplication1\WecomDocuments.json" DestinationFolder="$(OutDir)"
           Condition="!Exists('$(OutDir)WecomDocuments.json')" />
   </Target>
+  <Import Project="..\Tools\PackageAttachments\BuildAttachments.targets" />
 </Project>

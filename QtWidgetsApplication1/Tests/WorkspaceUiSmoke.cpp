@@ -4,6 +4,8 @@
 // This offline harness can inspect navigation without adding a login bypass to the app.
 #include "QtWidgetsApplication1.h"
 #include "functionselectwidget.h"
+#include "importpackageuploadwidget.h"
+#include "attachmentretrypage.h"
 #include "DailyReading.h"
 #include "AppVersion.h"
 #include "WorkspaceArt.h"
@@ -88,7 +90,7 @@ static int checkTrayRestore()
 }
 
 // Exchanges a single JSON request with an isolated workbench test pipe.
-static QJsonObject queryWorkspacePipe(const QString &endpoint, const QJsonObject &request)
+static QJsonObject queryWorkspacePipe(const QString &endpoint, const QJsonObject &request, int timeout=5000)
 {
     QLocalSocket pipe;
     QElapsedTimer timer;
@@ -102,7 +104,7 @@ static QJsonObject queryWorkspacePipe(const QString &endpoint, const QJsonObject
     pipe.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
     pipe.flush();
     QByteArray response;
-    while (!response.endsWith('\n') && timer.elapsed() < 5000) {
+    while (!response.endsWith('\n') && timer.elapsed() < timeout) {
         QApplication::processEvents();
         response += pipe.readAll();
         QThread::msleep(1);
@@ -277,6 +279,109 @@ int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
     app.setApplicationVersion(QStringLiteral(LEMON_VERSION_STRING));
+    if (app.arguments().value(1) == "--retry-test") {
+        QStandardPaths::setTestModeEnabled(true);
+        lemoncofighelper::SetHttpEnvironment("Dev2");
+        GlobalData data;
+        data.m_bLogin=true;data.m_nUserId=1;data.m_nServiceId=1;data.m_strNingMengCookie="offline";
+        QtWidgetsApplication1 window(&data);
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        window.resize(1250,820);window.show();settle();
+        auto open=[&](int n){
+            require(QMetaObject::invokeMethod(&window,"onFunctionSelected",Qt::DirectConnection,Q_ARG(int,n)),"page entry");
+            settle();
+        };
+        open(10);
+        auto *upload=window.findChild<QPushButton*>("btnRetryFromUpload");
+        auto *back=window.findChild<QPushButton*>("btnHeaderBack");
+        auto *page=window.findChild<QWidget*>("attachmentRetryPage");
+        require(upload && upload->isVisible() && back && page,"upload retry link");
+        upload->click();settle();
+        require(page->isVisible() && !upload->isVisible(),"retry inside stack");
+        back->click();settle();
+        require(!page->isVisible() && upload->isVisible(),"return to same upload page");
+        back->click();settle();
+        open(33);
+        require(page->isVisible(),"category entry");
+        if(app.arguments().size()>3) window.grab().save(app.arguments()[3]);
+        QTemporaryDir temp;
+        QDir dir(temp.path());
+        require(dir.mkpath("ImportResults"),"temporary history");
+        QFile log(dir.filePath("ImportResults/sample.txt"));
+        require(log.open(QIODevice::WriteOnly),"history open");
+        log.write(R"({"Data":{"Id":"00000000-0000-4000-8000-000000000001","AsName":"sample","AsId":42}})");
+        log.close();
+        const auto endpoint=LocalToolEndpoint::name("Attachments")+".test."+QString::number(app.applicationPid());
+        QJsonObject req{{"protocolVersion",1},{"action","find"},{"root",temp.path()},{"environment","Pro"}};
+        require(queryWorkspacePipe(endpoint,req)["error"].toObject()["code"]=="environment_mismatch","reject wrong environment");
+        req["environment"]="Dev2";
+        req["auth"]="forbidden";
+        require(queryWorkspacePipe(endpoint,req)["error"].toObject()["code"]=="invalid_request","reject external session");
+        req.remove("auth");
+        auto valid=[](const QJsonObject &r) {
+            auto rows=r["data"].toObject()["records"].toArray();
+            return r["ok"].toBool() && rows.size()==1 && rows[0].toObject()["asId"]=="42";
+        };
+        require(valid(queryWorkspacePipe(endpoint,req,30000)),"desktop pipe reads local record");
+        // Only forward this one synthetic, local-only query. Never accept a write on the test endpoint.
+        LocalToolServer bridge([&](const QJsonObject &input,LocalToolServer::Reply reply){
+            if(input!=req) return reply(LocalToolServer::error("denied","offline"));
+            reply(queryWorkspacePipe(endpoint,input,30000));
+        },35000,{},&window);
+        require(bridge.start(LocalToolEndpoint::name("Attachments"),temp.path()),"temporary CLI bridge");
+        QProcess process;
+        process.start(app.arguments()[2],{"attachments","find","--http-env","Dev2","--root",temp.path()});
+        require(process.waitForStarted(10000),"CLI started");
+        QElapsedTimer timer;timer.start();
+        while(process.state()!=QProcess::NotRunning && timer.elapsed()<40000) { settle();QThread::msleep(10); }
+        require(process.exitCode()==0 && valid(QJsonDocument::fromJson(process.readAllStandardOutput()).object()),"CLI to pipe to desktop to helper");
+        back->click();settle();
+        require(!page->isVisible() && !upload->isVisible(),"return to category");
+        fprintf(stdout,"PASS GUI navigation + environment + local-only pipe + CLI\n");
+        return 0;
+    }
+    if (app.arguments().value(1) == "--package-inspect") {
+        QStandardPaths::setTestModeEnabled(true);
+        lemoncofighelper::SetHttpEnvironment("Dev2");
+        GlobalData data;
+        data.m_bLogin=true; data.m_nUserId=1; data.m_nServiceId=1; data.m_strNingMengCookie="offline";
+        ImportPackageUploadWidget page(&data);
+        page.setAttribute(Qt::WA_DontShowOnScreen);
+        page.resize(960,680); page.show(); settle();
+        auto *toggle=page.findChild<QCheckBox*>("includePackageAttachments");
+        auto *submit=page.findChild<QPushButton*>("submitPackageAttachments");
+        require(toggle && submit && !toggle->isChecked() && !submit->isVisible(),"ZIP-only by default");
+        toggle->click(); settle();
+        require(submit->isVisible() && !submit->isEnabled(),"no upload before inspection");
+        QTemporaryDir temp;
+        const QString endpoint=LocalToolEndpoint::name("Packages")+".test."+QString::number(app.applicationPid());
+        LocalToolServer server([&page](const QJsonObject &msg,LocalToolServer::Reply done) {
+            if (msg.value("action")!="inspect") return done(LocalToolServer::error("denied","test"));
+            page.handleLocalRequest(msg,done);
+        },60000,{},&page);
+        require(server.start(endpoint,temp.path()),"isolated pipe");
+        QJsonObject request{{"protocolVersion",1},{"action","inspect"},{"input",app.arguments().at(2)},
+            {"attachmentRoot",app.arguments().at(3)},{"environment","Pro"}};
+        require(queryWorkspacePipe(endpoint,request).value("error").toObject().value("code")=="environment_mismatch","reject wrong env");
+        request["environment"]="Dev2";
+        const auto response=queryWorkspacePipe(endpoint,request,60000);
+        require(response.value("ok").toBool() && response.value("data").toObject().value("available").toInt()==3,"verify through pipe");
+        require(!submit->isEnabled(),"pipe cannot authorize GUI upload");
+        RepairPathSettings::setInputDir(temp.path());
+        QMimeData drag;
+        drag.setUrls({QUrl::fromLocalFile(app.arguments().at(2))});
+        QDragEnterEvent enter(QPoint(10,10),Qt::CopyAction,&drag,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(&page,&enter);
+        QDropEvent drop(QPointF(10,10),Qt::CopyAction,&drag,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(&page,&drop);
+        QElapsedTimer timer; timer.start();
+        while(!submit->isEnabled() && timer.elapsed()<30000) { settle(); QThread::msleep(5); }
+        require(submit->isEnabled(),"GUI drop inspected locally");
+        toggle->click();
+        require(!submit->isEnabled(),"cleared stale preview");
+        fprintf(stdout,"PASS: GUI attachment toggle, drop inspection, pipe inspection, wrong environment, stale preview\n");
+        return 0;
+    }
     if (app.arguments().value(1) == "--tray-restore")
         return checkTrayRestore();
     if (app.arguments().value(1) == "--qiyou" || app.arguments().value(1) == "--aisino-a6") {
@@ -503,7 +608,7 @@ int main(int argc, char **argv)
     menu->hide();
     capture("00-workspace");
     QSet<int> ids;
-    const int counts[] = {0, 5, 7, 5, 4, 5};
+    const int counts[] = {0, 6, 7, 5, 4, 5};
     require(FunctionSelectWidget::categoryForFunction(32) == 1, "cloud restore under cloud accounts");
     require(FunctionSelectWidget::categoryForFunction(31)==5, "capture under query and sessions");
     auto *pages = catalog->findChild<QStackedWidget*>("categoryPages");
@@ -529,7 +634,7 @@ int main(int argc, char **argv)
         require(count == counts[category], "expected category tool count");
         capture(QString("0%1-category").arg(category));
     }
-    require(ids.size() == 26 && ids.contains(30) && ids.contains(31) && ids.contains(32) && !ids.contains(4), "26 tools including cloud restore");
+    require(ids.size() == 27 && ids.contains(33) && ids.contains(30) && ids.contains(31) && ids.contains(32) && !ids.contains(4), "27 tools including attachment retry");
     require(ids.contains(20) && !ids.contains(19) && !ids.contains(22) && !ids.contains(25)
         && !ids.contains(26) && !ids.contains(27), "old restore cards merged into a single entry");
     window.findChild<QPushButton*>("btnSidebarHome")->click();

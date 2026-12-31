@@ -1,0 +1,13 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Target Name="BuildAttachments" AfterTargets="Build" Condition="'$(DesignTimeBuild)'!='true'">
+    <PropertyGroup>
+      <AttachmentOut>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(OutDir)'))</AttachmentOut>
+      <AttachmentInt>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(IntDir)', 'Attachments'))</AttachmentInt>
+    </PropertyGroup>
+    <Exec Command="dotnet build &quot;$(MSBuildThisFileDirectory)PackageAttachments.csproj&quot; --nologo -c Release -o &quot;$(AttachmentInt)bin&quot; -p:BaseIntermediateOutputPath=&quot;$(AttachmentInt)./&quot; -p:DefaultItemExcludes=&quot;obj/**&quot;" />
+    <ItemGroup>
+      <AttachmentRuntime Include="$(AttachmentInt)bin\PackageAttachments.exe;$(AttachmentInt)bin\PackageAttachments.dll;$(AttachmentInt)bin\PackageAttachments.deps.json;$(AttachmentInt)bin\PackageAttachments.runtimeconfig.json" />
+    </ItemGroup>
+    <Copy SourceFiles="@(AttachmentRuntime)" DestinationFolder="$(AttachmentOut)" SkipUnchangedFiles="true" Retries="5" RetryDelayMilliseconds="200" />
+  </Target>
+</Project>

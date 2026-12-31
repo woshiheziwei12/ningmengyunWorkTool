@@ -1148,6 +1148,15 @@ void WecomBrowser::setDataRendering(bool enabled)
     d->dataRendering = enabled;
     syncBounds();
 }
-void WecomBrowser::resizeEvent(QResizeEvent *event) { QWidget::resizeEvent(event); syncBounds(); }
-void WecomBrowser::showEvent(QShowEvent *event) { QWidget::showEvent(event); syncBounds(); }
+void WecomBrowser::resizeEvent(QResizeEvent *event)
+{
+    QWidget::resizeEvent(event);
+    // Qt delivers the resize before the child HWND has finished changing size.
+    QTimer::singleShot(0, this, [this] { syncBounds(); });
+}
+void WecomBrowser::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    QTimer::singleShot(0, this, [this] { syncBounds(); });
+}
 void WecomBrowser::hideEvent(QHideEvent *event) { QWidget::hideEvent(event); syncBounds(); }

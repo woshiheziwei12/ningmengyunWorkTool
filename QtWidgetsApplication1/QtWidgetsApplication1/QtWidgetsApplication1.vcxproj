@@ -256,6 +256,8 @@
     <ClCompile Include="jsonquerywidget.cpp" />
     <ClCompile Include="subjectcodeconflictwidget.cpp" />
     <ClCompile Include="subjectcodeseparatorwidget.cpp" />
+    <ClCompile Include="attachmentretrypage.cpp" />
+    <ClInclude Include="attachmentretrypage.h" />
     <ClCompile Include="importpackageuploadwidget.cpp" />
     <ClCompile Include="allownullaatypewidget.cpp" />
     <ClCompile Include="emptysubjectnamewidget.cpp" />
@@ -332,4 +334,5 @@
   <Target Name="DeployLocalSqlConfiguration" AfterTargets="Build" Condition="Exists('$(MSBuildProjectDirectory)\SqlServer211.local.json') and '$(CopyLocalSqlConfiguration)' == 'true'">
     <Copy SourceFiles="$(MSBuildProjectDirectory)\SqlServer211.local.json" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
+  <Import Project="..\Tools\PackageAttachments\BuildAttachments.targets" />
 </Project>
