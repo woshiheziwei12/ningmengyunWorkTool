@@ -7,11 +7,13 @@ namespace SqlServer211 {
 // This is an intentional fixed deployment configuration, not a discovered local instance.
 inline QString endpoint() { return QStringLiteral("192.168.1.211"); }
 inline QString sharedRoot() { return QStringLiteral("//192.168.1.211/hzw"); }
+inline QString localStagingRoot() { return QStringLiteral("D:/Backup"); }
 inline QString stagingDirectory(const QString& server, const QString& preference)
 {
     const QString path = preference.trimmed();
     if (server == endpoint() && !QDir::fromNativeSeparators(path).startsWith("//"))
         return sharedRoot();
+    if (path.isEmpty() && (server == "." || server.startsWith(".\\"))) return localStagingRoot();
     return path;
 }
 inline T3ServerInfo version()

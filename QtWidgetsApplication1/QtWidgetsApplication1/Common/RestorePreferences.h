@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "repairpathsettings.h"
+#include "SqlServer211.h"
 #include <QComboBox>
 #include <QDir>
 #include <QLineEdit>
@@ -30,7 +31,7 @@ inline QString stagingDirectory()
         QStringList keys = settings.childKeys();
         const QString local = QStringLiteral("2e");
         if (keys.removeOne(local)) keys.prepend(local);
-        QString path = QStringLiteral("D:\\Backup");
+        QString path = QDir::toNativeSeparators(SqlServer211::localStagingRoot());
         for (const auto& oldKey : keys) {
             const QString saved = settings.value(oldKey).toString().trimmed();
             if (!saved.isEmpty()) { path = saved; break; }

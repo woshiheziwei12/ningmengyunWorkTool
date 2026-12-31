@@ -155,7 +155,21 @@ async def run(pid, network=None):
         worker.join(timeout=1)
 
 
-if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3) or not all(arg.isdecimal() for arg in sys.argv[1:]):
+def main(args):
+    if args == ["--standby"]:
+        # Imports are complete. No CA, listener or redirector exists yet.
+        # This process accepts one target, then EOF still means stop.
+        print("LOADED", flush=True)
+        line = sys.stdin.buffer.readline(64)
+        if not line:
+            return
+        if not line.endswith(b"\n") or not line.isascii():
+            raise SystemExit("Invalid target command")
+        args = line.decode("ascii").rstrip("\r\n").split(" ")
+    if len(args) not in (1, 2) or not all(arg.isdecimal() for arg in args):
         raise SystemExit("Expected application PID and optional browser network PID")
-    asyncio.run(run(*map(int, sys.argv[1:])))
+    asyncio.run(run(*map(int, args)))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

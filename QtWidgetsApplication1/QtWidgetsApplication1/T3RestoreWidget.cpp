@@ -59,7 +59,7 @@ T3RestoreWidget::T3RestoreWidget(QWidget* parent):QWidget(parent)
 
     auto* sourceRow=new QHBoxLayout();m_source=t3Edit(this,"t3Source",QString::fromUtf8(u8"选择或拖入备份包"));m_sourceButton=new QPushButton(QString::fromUtf8(u8"选择备份"),this);
     sourceRow->addWidget(new QLabel(QString::fromUtf8(u8"备份包"),this));sourceRow->addWidget(m_source,1);sourceRow->addWidget(m_sourceButton);layout->addLayout(sourceRow);
-    auto* stagingRow=new QHBoxLayout();m_staging=t3Edit(this,"t3Staging",QString::fromUtf8(u8"本机可留空自动选择；211 自动使用共享目录"));m_stageButton=new QPushButton(QString::fromUtf8(u8"选择暂存目录"),this);
+    auto* stagingRow=new QHBoxLayout();m_staging=t3Edit(this,"t3Staging",QString::fromUtf8(u8"本机留空使用 D:\\Backup；211 自动使用共享目录"));m_stageButton=new QPushButton(QString::fromUtf8(u8"选择暂存目录"),this);
     stagingRow->addWidget(new QLabel(QString::fromUtf8(u8"备份暂存"),this));stagingRow->addWidget(m_staging,1);stagingRow->addWidget(m_stageButton);layout->addLayout(stagingRow);
     auto* stagingHint=new QLabel(QString::fromUtf8(u8"恢复到 211 时自动使用 \\\\192.168.1.211\\hzw，也可填写其他可写且 SQL Server 可读的 UNC 目录。切换实例时按需复制已暂存的备份。"),this);
     stagingHint->setWordWrap(true);layout->addWidget(stagingHint);

@@ -1,5 +1,6 @@
 ﻿#include "SqlBackupCompatibility.h"
 #include "U8BackupRestorer.h"
+#include "LocalSqlInstances.h"
 #include "SqlServer211.h"
 #include "RemoteFileTransfer.h"
 #include <QDate>
@@ -179,18 +180,18 @@ QString U8BackupRestorer::controlSchemaSql(const QString& controlDatabase)
         "cAcc_Id nvarchar(3) NOT NULL,cDatabase nvarchar(128) NOT NULL PRIMARY KEY,iBeginYear int NOT NULL); "
         "IF (SELECT COUNT(*) FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.UA_Account') "
         "AND name IN(N'cAcc_Id',N'cAcc_Name',N'cUnitName',N'iYear',N'iMonth',N'cTradeKind'))<>6 "
-        "RAISERROR(N'Existing UA_Account is missing required U8 columns.',16,1); "
+        "RAISERROR(N'[U8_CONTROL_SCHEMA] Existing UA_Account is missing required U8 columns.',16,1); "
         "IF (SELECT COUNT(*) FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.UA_AccountDatabase') "
         "AND name IN(N'cAcc_Id',N'cDatabase',N'iBeginYear'))<>3 "
-        "RAISERROR(N'Existing UA_AccountDatabase is missing required U8 columns.',16,1); "
+        "RAISERROR(N'[U8_CONTROL_SCHEMA] Existing UA_AccountDatabase is missing required U8 columns.',16,1); "
         "IF EXISTS(SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.UA_Account') "
         "AND name NOT IN(N'cAcc_Id',N'cAcc_Name',N'cUnitName',N'iYear',N'iMonth',N'cTradeKind') "
         "AND is_nullable=0 AND is_identity=0 AND is_computed=0 AND default_object_id=0 AND system_type_id<>189) "
-        "RAISERROR(N'Existing UA_Account requires additional fields.',16,1); "
+        "RAISERROR(N'[U8_CONTROL_SCHEMA] Existing UA_Account requires additional fields.',16,1); "
         "IF EXISTS(SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.UA_AccountDatabase') "
         "AND name NOT IN(N'cAcc_Id',N'cDatabase',N'iBeginYear') "
         "AND is_nullable=0 AND is_identity=0 AND is_computed=0 AND default_object_id=0 AND system_type_id<>189) "
-        "RAISERROR(N'Existing UA_AccountDatabase requires additional fields.',16,1); "
+        "RAISERROR(N'[U8_CONTROL_SCHEMA] Existing UA_AccountDatabase requires additional fields.',16,1); "
         "COMMIT TRANSACTION; END TRY BEGIN CATCH IF @@TRANCOUNT>0 ROLLBACK TRANSACTION; "
         "DECLARE @message nvarchar(2048); SET @message=ERROR_MESSAGE(); RAISERROR(N'%s',16,1,@message); END CATCH;")
         .arg(u8Identifier(controlDatabase));
@@ -282,7 +283,7 @@ static bool u8LoadMetadata(QSqlDatabase& db, const QString& path, const T3Backup
 }
 T3RestoreResult U8BackupRestorer::restore(const T3SqlConnection& options, const T3BackupAnalysis& analysis,
     const QVector<T3RestoreSelection>& selections, const QString& dataDirectory, const QString& logDirectory,
-    const Cancel& cancel, const Progress& progress, const QString& controlDatabase)
+    const Cancel& cancel, const Progress& progress, const QString& controlDatabase, const SchemaConflict& onConflict)
 {
     T3RestoreResult result;
     const auto perform = [&]() {
@@ -345,10 +346,39 @@ T3RestoreResult U8BackupRestorer::restore(const T3SqlConnection& options, const 
         { result.error = QString::fromUtf8(u8"备份内账套信息格式不受支持，尚未恢复目标库。"); return; }
         if (u8Cancelled(cancel)) { result.stopped = true; return; }
         u8Report(progress, QString::fromUtf8(u8"账套：%1；启用：%2-%3；准则：%4").arg(metadata.accountName).arg(metadata.year).arg(metadata.month).arg(metadata.tradeKind));
-        if (!u8Execute(session.db, T3BackupRestorer::controlDatabaseSql(dataDirectory, logDirectory,
-            QUuid::createUuid().toString(QUuid::Id128), controlDatabase), &result.error)
-            || !u8Execute(session.db, controlSchemaSql(controlDatabase), &result.error)
-            || !u8Execute(session.db, registrationSql(selections, metadata, true, controlDatabase), &result.error)) {
+        const auto ensureControlDatabase = [&]() {
+            return u8Execute(session.db, T3BackupRestorer::controlDatabaseSql(dataDirectory, logDirectory,
+                QUuid::createUuid().toString(QUuid::Id128), controlDatabase), &result.error);
+        };
+        const auto schema = controlSchemaSql(controlDatabase);
+        const bool databaseReady = ensureControlDatabase();
+        bool ready = databaseReady && u8Execute(session.db, schema, &result.error);
+        // Only the explicit schema checks can offer cleanup. Registration errors, duplicate
+        // names, backup failures and non-interactive calls never enter this path.
+        if (databaseReady && !ready && result.error.contains("[U8_CONTROL_SCHEMA]") && onConflict
+            && controlDatabase == "UFSystem" && LocalSqlInstances::isLocalEndpoint(options.server)
+            && options.server == analysis.targetServer && !u8Cancelled(cancel)) {
+            // Release UFSystem before a separate cleanup session can disconnect its users.
+            if (!u8Execute(session.db, "USE master;", &result.error)) return;
+            QSqlQuery identity(session.db);
+            if (!identity.exec("SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ServerName'))") || !identity.next()
+                || identity.value(0).toString().isEmpty()
+                || identity.value(0).toString().compare(analysis.server.name, Qt::CaseInsensitive) != 0) {
+                result.error = QStringLiteral("无法核对恢复实例，已停止，未清理数据库。");
+                return;
+            }
+            const QString instance = identity.value(0).toString();
+            identity.finish();
+            if (!onConflict(instance, &result.error)) {
+                result.stopped = u8Cancelled(cancel);
+                return;
+            }
+            if (u8Cancelled(cancel)) { result.stopped = true; return; }
+            result.error.clear();
+            u8Report(progress, QStringLiteral("已核实实例清空，正在重建 U8 控制库并继续恢复…"));
+            ready = ensureControlDatabase() && u8Execute(session.db, schema, &result.error);
+        }
+        if (!ready || !u8Execute(session.db, registrationSql(selections, metadata, true, controlDatabase), &result.error)) {
             result.error = QString::fromUtf8(u8"U8 控制库登记预检失败，尚未恢复目标库。已有控制表不自动改结构：%1").arg(result.error); return;
         }
         if (!u8Execute(session.db, "USE master;", &result.error)) return;

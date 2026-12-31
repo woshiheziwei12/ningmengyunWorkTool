@@ -3,12 +3,16 @@
 #include "Common/BakLocalCommands.h"
 #include <QJsonArray>
 #include "DatabaseCleanupWidget.h"
+#include "U8RestoreWidget.h"
 #include <QApplication>
 #include <QComboBox>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QEventLoop>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSysInfo>
 #include <QTableWidget>
@@ -228,8 +232,137 @@ void runDatabaseCleanerTests()
     std::puts("PASS: database cleanup offline workflow, system protection, stale plans, snapshots, failures, cancellation and SQL escaping");
 }
 
+void runU8CleanupTests()
+{
+    using Restore = U8BackupRestorer;
+    check(Restore::controlSchemaSql().count("[U8_CONTROL_SCHEMA]") == 4,
+        "both missing columns and extra required fields have explicit conflict markers");
+    enum class Case { Cancel, Accept, Changed, Added, Failed, LateAddition, Stop, BackupChanged,
+        OtherError, Remote, WrongServer, ScanFailed, VerifyFailed, RestoreFailed };
+    const auto run = [](Case scenario) {
+        U8RestoreWidget widget;
+        widget.setStyleSheet(WorkspaceArt::defaultStyleSheet());
+        const QString endpoint = scenario == Case::Remote ? "192.168.1.211" : ".\\U8TEST";
+        const QString server = "machine\\U8TEST";
+        if (widget.m_target->findData(endpoint) == -1) widget.m_target->addItem("test", endpoint);
+        widget.m_target->setCurrentIndex(widget.m_target->findData(endpoint));
+        widget.m_analysis.success = true;
+        widget.m_analysis.server.name = server;
+        widget.m_analysis.targetServer = endpoint;
+        widget.m_analysis.preparedPath = "staged.bak";
+        widget.m_analysis.sets = {{1, "UFDATA_001_2002"}, {2, "UFMeta_001"}};
+        widget.m_dataDirectory->setText("data");
+        widget.m_logDirectory->setText("logs");
+        widget.m_table->setRowCount(2);
+        for (int i = 0; i < 2; ++i) {
+            auto* select = new QTableWidgetItem();
+            select->setCheckState(i == 0 ? Qt::Checked : Qt::Unchecked);
+            widget.m_table->setItem(i, 0, select);
+            widget.m_table->setItem(i, 3, new QTableWidgetItem(i == 0 ? "UFDATA_002_2002" : "UFMeta_002"));
+        }
+        widget.setBusy(false);
+        int attempts = 0, opened = 0, prompts = 0, restored = 0, finished = 0;
+        QStringList deleted;
+        widget.m_openLocal = [&](const QString& target) {
+            check(target == ".\\U8TEST", "only the selected local instance is inspected");
+            ++opened;
+            auto session = std::make_unique<FakeSession>();
+            session->catalog.localInstance = target;
+            session->catalog.server = scenario == Case::WrongServer ? "another" : server;
+            session->catalog.databases = {database(10, "UFSystem"), database(11, "other"), database(12, "snapshot", 11)};
+            if (scenario == Case::ScanFailed) session->catalog.error = "cannot enumerate";
+            if (scenario == Case::VerifyFailed) session->failFinalRead = true;
+            if (opened == 2 && scenario == Case::Changed) session->catalog.databases[1].id = 20;
+            if (opened == 2 && scenario == Case::Added) session->catalog.databases.append(database(13, "new"));
+            if (scenario == Case::Failed) session->failName = "other";
+            if (scenario == Case::LateAddition) session->createNewAfterDrop = true;
+            session->onDrop = [&](const QString& name) {
+                deleted << name;
+                if (scenario == Case::Stop) widget.m_stop->store(true);
+            };
+            return session;
+        };
+        widget.m_restore = [&](const T3SqlConnection& options, const T3BackupAnalysis& analysis,
+            const QVector<T3RestoreSelection>& selected, const QString& data, const QString& logs,
+            const Restore::Cancel&, const Restore::Progress&, const QString& control, const Restore::SchemaConflict& conflict) {
+            ++attempts;
+            check(options.server == endpoint && analysis.preparedPath == "staged.bak" && data == "data"
+                && logs == "logs" && control == "UFSystem" && selected.size() == 1
+                && selected.first().targetDatabase == "UFDATA_002_2002", "retry retains backup, selection, rename and directories");
+            T3RestoreResult result;
+            if (scenario == Case::OtherError || (scenario == Case::BackupChanged && attempts == 2)) {
+                result.error = "unrelated failure";
+                return result;
+            }
+            result.error = "schema mismatch";
+            if (conflict(server, &result.error)) {
+                check(attempts == 2 && deleted == QStringList{"snapshot","UFSystem","other"},
+                    "resume only after all approved databases have been deleted, snapshots first");
+                ++restored;
+                if (scenario == Case::RestoreFailed) { result.error = "restore failure after cleanup"; return result; }
+                result.error.clear();
+                result.items.append({selected.first().targetDatabase, true, true});
+            }
+            return result;
+        };
+        QEventLoop loop;
+        QTimer poll;
+        QObject::connect(&poll, &QTimer::timeout, &loop, [&]() {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto* buttons = dialog->findChild<QDialogButtonBox*>();
+            auto* list = dialog->findChild<QPlainTextEdit*>();
+            QString text;
+            for (auto* label : dialog->findChildren<QLabel*>()) text += label->text();
+            check(++prompts == 1 && !widget.m_target->isEnabled() && !widget.m_restoreButton->isEnabled()
+                && text.contains(server) && text.contains(endpoint) && text.contains(QStringLiteral("永久删除"))
+                && text.contains("3 ") && list && list->isReadOnly() && list->toPlainText().contains("UFSystem")
+                && list->toPlainText().contains("other") && list->toPlainText().contains(QStringLiteral("【快照】snapshot"))
+                && buttons && buttons->buttonRole(qobject_cast<QPushButton*>(dialog->focusWidget())) == QDialogButtonBox::RejectRole,
+                "U8 prompt locks target, lists exact scope and defaults to cancel");
+            if (scenario == Case::Cancel) {
+                const auto output = QCoreApplication::arguments().value(1);
+                if (!output.isEmpty())
+                    check(dialog->grab().save(output + "/u8-cleanup-confirmation.png"), "save U8 cleanup prompt");
+                dialog->reject();
+                return;
+            }
+            for (auto* button : buttons->buttons())
+                if (buttons->buttonRole(button) == QDialogButtonBox::DestructiveRole) { button->click(); return; }
+            qFatal("missing explicit clear and restore action");
+        });
+        QObject::connect(&widget, &U8RestoreWidget::operationFinished, &loop, [&](bool success) {
+            ++finished;
+            check(success == (scenario == Case::Accept), "only complete cleanup and restore succeeds");
+            loop.quit();
+        });
+        QTimer::singleShot(10000, &loop, []() { qFatal("U8 cleanup timed out"); });
+        poll.start(5);
+        widget.m_restoreButton->click();
+        loop.exec();
+        const bool prompt = scenario != Case::OtherError && scenario != Case::Remote && scenario != Case::WrongServer
+            && scenario != Case::ScanFailed;
+        check(prompts == int(prompt) && attempts == (prompt && scenario != Case::Cancel ? 2 : 1)
+            && restored == int(scenario == Case::Accept || scenario == Case::RestoreFailed) && finished == 1 && !widget.m_worker
+            && widget.m_target->isEnabled() && widget.m_restoreButton->isEnabled(), "one confirmation and final completion");
+        if (scenario == Case::VerifyFailed || scenario == Case::RestoreFailed)
+            check(deleted.size() == 3 && widget.m_log->toPlainText().contains(
+                scenario == Case::VerifyFailed ? "Connection lost" : "restore failure after cleanup"), "no second cleanup on failure");
+        else if (scenario == Case::Failed || scenario == Case::LateAddition || scenario == Case::Stop)
+            check(widget.m_log->toPlainText().contains(QStringLiteral("剩余数据库"))
+                && deleted.size() == (scenario == Case::Stop ? 1 : 3), "partial cleanup stops restoration and reports remaining databases");
+        else if (scenario != Case::Accept)
+            check(deleted.isEmpty(), "no deletion on cancel, stale catalog, unrelated failure or remote target");
+    };
+    for (auto scenario : {Case::Cancel, Case::Accept, Case::Changed, Case::Added, Case::Failed, Case::LateAddition,
+        Case::Stop, Case::BackupChanged, Case::OtherError, Case::Remote, Case::WrongServer, Case::ScanFailed,
+        Case::VerifyFailed, Case::RestoreFailed}) run(scenario);
+    std::puts("PASS: U8 local cleanup prompt, cancellation, scope changes, failures and verified restore continuation");
+}
+
 void runDatabaseCleanupWidgetTests()
 {
+    runU8CleanupTests();
     DatabaseCleanupWidget widget;
     Catalog catalog;
     catalog.server = "offline-test-instance";

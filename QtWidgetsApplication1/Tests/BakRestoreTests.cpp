@@ -7,6 +7,7 @@
 #include "Common/SqlServer211.h"
 #include "Common/RestorePreferences.h"
 #include "BakRestoreWidget.h"
+#include "BackupRestoreWidget.h"
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -22,6 +23,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QProcess>
 #include <QRegularExpression>
@@ -424,15 +426,18 @@ void runBakRestoreTests()
         }
         page.m_table->item(row, BakRestoreWidget::TargetDatabase)->setText(prefix + "_Account");
         const bool restored = waitFor([&]() { page.m_restoreButton->click(); });
-        auto* dialog = page.findChild<QMessageBox*>();
-        if (!restored || !dialog || !dialog->isVisible())
+        const auto summary = page.m_summary->text();
+        if (!restored)
             std::fprintf(stderr, "Suda restore result: %s\n", page.m_summary->text().toUtf8().constData());
-        checkBak(restored && dialog && dialog->isVisible(), "Suda registration and visible completion dialog");
+        auto* notice = page.findChild<QMessageBox*>();
+        checkBak(restored && (expected == "5000" ? !notice : notice && notice->isVisible()
+            && notice->text().contains(expected == "standard" ? "Std" : "Pro")
+            && notice->detailedText() == summary), "only Suda 3000 reports its edition in a dialog");
         const QString control = prefix + (expected == "standard" ? "_CWACCSET" : "_SDAccset");
-        checkBak(dialog->text().contains(control) && dialog->text().contains(expected == "standard"
-            ? QStringLiteral("标准版") : expected == "5000" ? QStringLiteral("速达 5000") : QStringLiteral("专业版")) && dialog->text().contains(QStringLiteral("已登记并回读")),
-            "Suda completion dialog identifies edition and verified control database");
-        qInfo().noquote() << "PASS: Suda GUI restore and final notice" << expected << control;
+        checkBak(summary.contains(control) && summary.contains(expected == "standard"
+            ? QStringLiteral("标准版") : expected == "5000" ? QStringLiteral("速达 5000") : QStringLiteral("专业版")) && summary.contains(QStringLiteral("已登记并回读")),
+            "Suda page identifies edition and verified control database");
+        qInfo().noquote() << "PASS: Suda GUI restore and edition result" << expected << control;
         return;
     }
     checkBak(BakBackupRestorer::isSupportedHeader("TAPE"), "accepts native TAPE backups");
@@ -449,6 +454,186 @@ void runBakRestoreTests()
     writeFixture(first); writeFixture(second); writeFixture(third);
     writeFixture(temporary.filePath("notes.txt"));
     writeFixture(temporary.filePath("backup.zip"));
+    // Exercise the same UI completion path without connecting to SQL or restoring a database.
+    using Mode = BakRestoreWidget::Mode;
+    for (const auto mode : {Mode::AisinoA6, Mode::Qiyou3E, Mode::Suda3000, Mode::Suda5000}) {
+        BakRestoreWidget page(nullptr, mode);
+        page.m_batch.entries = {entry(first, "Business_A")};
+        page.renderEntries(false);
+        const QString control = mode == Mode::AisinoA6 ? "acc_sys" : mode == Mode::Qiyou3E ? "CF3E_Admin"
+            : mode == Mode::Suda3000 ? "test_CWACCSET" : "test_SDAccset";
+        T3RestoreItem item;
+        item.database = "Business_A";
+        item.databaseRestored = item.success = true;
+        if (page.isSuda()) {
+            item.sudaRegistration["edition"] = mode == Mode::Suda5000 ? "5000" : "standard";
+            item.sudaRegistration["message"] = control + QStringLiteral(" 已登记并回读");
+        }
+        T3RestoreResult result;
+        result.items.append(item);
+        const auto checkResult = [&](const QString& expected, const QString& popupLabel = QString()) {
+            page.setBusy(true, true);
+            page.finishRestore({{0, item.database}}, result);
+            checkBak(page.m_summary->text().contains(expected)
+                && tableText(page.m_table, 0, BakRestoreWidget::Status).contains(expected)
+                && page.m_log->toPlainText().contains(expected), "restore result stays in the page, table and log");
+            auto* notice = page.findChild<QMessageBox*>();
+            if (popupLabel.isEmpty()) checkBak(!notice, "no dialog without Suda 3000 edition result");
+            else {
+                checkBak(notice && notice->isVisible() && notice->text().contains(popupLabel)
+                    && notice->text().contains(item.database) && notice->detailedText() == page.m_summary->text()
+                    && notice->icon() == (result.items.first().success ? QMessageBox::Information : QMessageBox::Warning),
+                    "Suda 3000 edition dialog identifies the database and retains registration details");
+                notice->accept();
+                QApplication::sendPostedEvents(notice, QEvent::DeferredDelete);
+            }
+        };
+        checkResult(control, mode == Mode::Suda3000 ? QStringLiteral("标准版（Std）") : QString());
+        if (mode == Mode::Suda3000) {
+            auto& receipt = result.items.first().sudaRegistration;
+            receipt["edition"] = "pro";
+            receipt["message"] = QStringLiteral("test_SDAccset 已登记并回读");
+            checkResult("test_SDAccset", QStringLiteral("专业版（Pro）"));
+            result.items.first().success = false;
+            receipt["edition"] = "ambiguous";
+            receipt["message"] = QStringLiteral("两种结构同时匹配");
+            checkResult(QStringLiteral("同时匹配"), QStringLiteral("无法确定版本"));
+            receipt["edition"] = "unknown";
+            receipt["message"] = QStringLiteral("未能识别");
+            checkResult(QStringLiteral("未能识别"), QStringLiteral("未识别出版本"));
+        }
+        result.items.first().success = false;
+        result.items.first().sudaRegistration = {};
+        result.items.first().error = result.error = QStringLiteral("业务库已保留，登记失败");
+        checkResult(result.error);
+        result = {};
+        result.stopped = true;
+        page.finishRestore({{0, item.database}}, result);
+        checkBak(!page.findChild<QMessageBox*>() && page.m_summary->text().contains(QStringLiteral("已停止")),
+            "stopped restore stays on the page");
+    }
+    qInfo() << "PASS: only Suda 3000 shows a version dialog (Std, Pro, ambiguous, unknown)";
+    // Opt-in: read a native A6 file and exercise actual local instance changes.
+    // No restore operation is invoked, even when the selection is valid.
+    const auto a6Sample = qEnvironmentVariable("A6_READ_ONLY_SAMPLE");
+    if (!a6Sample.isEmpty()) {
+        const auto before = fileHash(a6Sample);
+        BakRestoreWidget page(nullptr, BakRestoreWidget::Mode::AisinoA6);
+        page.setAttribute(Qt::WA_DontShowOnScreen);
+        page.m_source->setText(a6Sample);
+        page.m_staging->setText(qEnvironmentVariable("BAK_RESTORE_STAGING"));
+        const auto wait = [&](const std::function<void()>& start) {
+            QEventLoop loop;
+            bool success = false;
+            const auto connection = QObject::connect(&page, &BakRestoreWidget::operationFinished,
+                &loop, [&](bool ok) { success = ok; loop.quit(); });
+            QTimer::singleShot(90000, &loop, &QEventLoop::quit);
+            start();
+            loop.exec();
+            QObject::disconnect(connection);
+            return success;
+        };
+        checkBak(wait([&] { page.m_readButton->click(); }) && page.m_restoreButton->isEnabled()
+            && page.m_batch.targetEndpoint == page.m_target->currentData().toString(), "A6 auto-match");
+        const auto path = page.m_batch.entries.first().analysis.preparedPath;
+        checkBak(QDir::fromNativeSeparators(path).startsWith(QDir::fromNativeSeparators(page.m_staging->text()) + '/')
+            || QFileInfo(path) == QFileInfo(a6Sample), "A6 respects custom staging when needed");
+        page.resize(1100, 1100);
+        page.show();
+        QApplication::processEvents();
+        page.grab().save(QCoreApplication::arguments().value(1) + "/a6-read.png");
+        if (page.m_target->count() == 2 && page.m_target->findData(".\\SQL2008R2") >= 0
+            && page.m_target->findData(".") >= 0) {
+            const auto initial = page.connectionOptions();
+            const auto firstVersion = SqlBackupCompatibility::engineVersion(page.m_batch.targetInfo.version);
+            page.m_table->item(0, BakRestoreWidget::TargetDatabase)->setText("A6_Edited");
+            checkBak(wait([&] { page.m_target->setCurrentIndex(1-page.m_target->currentIndex()); })
+                && page.m_batch.entries.first().analysis.preparedPath == path
+                && page.selections().first().targetDatabase == "A6_Edited", "A6 manual switch keeps plan and staged input");
+            if (firstVersion >= 1600 && SqlBackupCompatibility::engineVersion(page.m_batch.targetInfo.version) == 1050) {
+                // Simulate old and new headers in memory. Only the live versions and file visibility are queried.
+                const auto alternate = page.connectionOptions();
+                auto plan = page.m_batch;
+                auto& header = plan.entries.first().analysis.sets.first();
+                header.softwareVersionMajor = 8;
+                header.softwareVersionMinor = 0;
+                header.databaseVersion = 539;
+                const auto legacy = BakBackupRestorer::matchTarget(plan, {initial, alternate}, page.m_staging->text());
+                checkBak(legacy.entries.first().analysis.success && legacy.targetEndpoint == alternate.server,
+                    "SQL 2000 header switches to the older compatible instance");
+                const auto blocked = BakBackupRestorer::matchTarget(plan, {initial}, page.m_staging->text());
+                checkBak(!blocked.error.isEmpty() && !blocked.entries.first().analysis.success,
+                    "no compatible instance keeps the row and prevents restore");
+                header.softwareVersionMajor = 16;
+                header.databaseVersion = 957;
+                const auto modern = BakBackupRestorer::matchTarget(plan, {alternate, initial}, page.m_staging->text());
+                checkBak(modern.entries.first().analysis.success && modern.targetEndpoint == initial.server,
+                    "SQL 2022 header switches back to the newer compatible instance");
+                qInfo() << "PASS: automatic native target switch in both directions and incompatible-only guard";
+            }
+        }
+        checkBak(fileHash(a6Sample) == before, "A6 original unchanged");
+        qInfo() << "PASS: A6 GUI read-only matching and staging" << page.m_batch.targetEndpoint;
+    }
+    {
+        const auto dat = temporary.filePath("account.DAT");
+        writeFixture(dat);
+        QString problem;
+        checkBak(PlatformBackupRestore::supports("aisino-a6") &&
+            BakBackupRestorer::discoverFiles(dat, &problem).isEmpty(), "A6 DAT is separate from generic BAK");
+        T3SqlConnection local, remote;
+        local.server = ".";
+        remote.server = "192.168.1.211";
+        checkBak(!BakBackupRestorer::readAisinoA6({remote}, dat, {}).error.isEmpty()
+            && !BakBackupRestorer::readAisinoA6({local}, temporary.path(), {}).error.isEmpty(),
+            "A6 needs a local instance and one file");
+        const auto cancelled = BakBackupRestorer::readAisinoA6({local}, dat, "//other/share", [] { return true; });
+        checkBak(BakBackupRestorer::readQiyou({local}, first, "//other/share", [] { return true; }).stopped,
+            "Qiyou accepts shared staging before cancellation without accessing it");
+        checkBak(cancelled.stopped && cancelled.entries.size() == 1 && cancelled.entries.first().aisinoA6,
+            "A6 recognizes DAT without renaming it");
+        BakBackupBatch a6;
+        auto row = entry(dat, "A60012026");
+        row.aisinoA6 = true;
+        checkBak(row.a6AccountName() == "A60012026", "absent description uses the original database name");
+        row.backupDescription = QStringLiteral("测试账套");
+        a6.entries = {row};
+        checkBak(BakBackupRestorer::validateSelections(a6, {{0, "A6_Copy"}}).isEmpty()
+            && !BakBackupRestorer::validateSelections(a6, {{0, "ACC_SYS"}}).isEmpty()
+            && !BakBackupRestorer::validateSelections(a6, {{0, "A6'bad"}}).isEmpty(), "A6 protects the picker and its key");
+        checkBak(!BakBackupRestorer::validateTarget(a6, remote, {}).error.isEmpty(), "A6 revalidation stays local");
+        a6.entries[0].analysis.sets[0].databaseName = "Other";
+        checkBak(!BakBackupRestorer::isRestorable(a6.entries.first()), "unrelated native backup cannot register as A6");
+
+        BackupRestoreWidget restore;
+        auto* software = restore.findChild<QComboBox*>("restoreSoftware");
+        checkBak(software && software->findData(35) >= 0, "A6 is available in the unified restore page");
+        software->setCurrentIndex(software->findData(35));
+        auto* page = restore.findChild<BakRestoreWidget*>("aisinoA6RestorePage");
+        checkBak(page && page->acceptDrops() && page->m_directoryButton->isHidden()
+            && page->m_target->property("localOnly").toBool() && page->m_target->findData(remote.server) < 0,
+            "A6 page accepts files and only offers local targets");
+        page->m_source->setText(dat);
+        page->m_batch.entries = {row};
+        page->renderEntries(false);
+        checkBak(tableText(page->m_table, 0, BakRestoreWidget::File).contains(row.backupDescription)
+            && tableText(page->m_table, 0, BakRestoreWidget::TargetDatabase) == "A60012026",
+            "A6 displays the account label separately from its target database");
+        auto* versions = page->findChild<QCheckBox*>("bakShowVersions");
+        checkBak(versions && page->m_table->isColumnHidden(BakRestoreWidget::InternalVersion), "compact software table");
+        versions->click();
+        checkBak(!page->m_table->isColumnHidden(BakRestoreWidget::InternalVersion), "technical details remain available");
+        page->m_staging->setText("//custom/share");
+        checkBak(page->m_table->rowCount() == 1 && RestorePreferences::stagingDirectory() == "//custom/share",
+            "A6 staging edits persist without dropping analysis");
+        restore.selectSoftware(34);
+        auto* staging = restore.findChild<QLineEdit*>("bakStaging");
+        checkBak(staging && staging->text() == "//custom/share", "Qiyou inherits A6 staging");
+        staging->clear();
+        restore.selectSoftware(20);
+        checkBak(restore.findChild<QLineEdit*>("t3Staging")->text().isEmpty(), "T3 inherits explicitly empty staging");
+        RestorePreferences::setStagingDirectory(originalStaging);
+    }
     writeFixture(outside.filePath("must-not-follow.bak"));
     bool linkedDirectory = false;
 #ifdef Q_OS_WIN

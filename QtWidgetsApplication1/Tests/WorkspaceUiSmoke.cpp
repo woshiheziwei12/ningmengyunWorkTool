@@ -245,16 +245,44 @@ static int checkQiyou(const QStringList& args)
     return 0;
 }
 
+// Exercise the same catalog and account-picker queries as bak recover.
+static int checkAisinoA6(const QStringList& args)
+{
+    require(args.size() == 4 || args.size() == 7, "A6 instance, file and optional operation, database, account");
+    T3SqlConnection db;
+    db.server = args.at(2);
+    require(LocalSqlInstances::isLocalEndpoint(db.server), "A6 local instance");
+    db.driver = T3BackupRestorer::availableDrivers().value(0);
+    const auto catalog = PlatformBackupRestore::inspect("aisino-a6", args.at(3), {}, db);
+    qInfo() << catalog.error << catalog.entries;
+    require(catalog.error.isEmpty() && catalog.entries.size() == 1, "one A6 backup set");
+    const auto row = catalog.entries.first().toObject();
+    require(row["restorable"].toBool() && row["controlDatabase"] == "acc_sys", "A6 native backup");
+    if (args.size() == 4) return 0;
+    const bool repeat = args.at(4) == "--verify-repeat";
+    require((repeat || args.at(4) == "--restore-new") && args.at(5) == row["recommendedDatabase"].toString()
+            && args.at(6) == row["accountName"].toString(), "exact A6 database and account label");
+    const auto result = catalog.restore(0, args.at(5));
+    require(result.error.isEmpty() && result.items.size() == 1, qPrintable(result.error));
+    require(result.items.first().success && result.items.first().databaseRestored != repeat, "A6 restore or verify only");
+    QString error;
+    const auto accounts = PlatformBackupRestore::verify("aisino-a6", db, args.at(5), &error);
+    require(error.isEmpty() && accounts.size() == 1 && accounts.first().toObject()["id"] == args.at(5)
+            && accounts.first().toObject()["name"] == args.at(6), "exact A6 account picker entry");
+    qInfo() << "Verified A6 picker" << accounts;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
     app.setApplicationVersion(QStringLiteral(LEMON_VERSION_STRING));
     if (app.arguments().value(1) == "--tray-restore")
         return checkTrayRestore();
-    if (app.arguments().value(1) == "--qiyou") {
+    if (app.arguments().value(1) == "--qiyou" || app.arguments().value(1) == "--aisino-a6") {
         QStandardPaths::setTestModeEnabled(true);
         QSettings::setDefaultFormat(QSettings::IniFormat);
-        return checkQiyou(app.arguments());
+        return app.arguments().at(1) == "--qiyou" ? checkQiyou(app.arguments()) : checkAisinoA6(app.arguments());
     }
     if (argc == 3 && QString::fromLocal8Bit(argv[1]) == "--exit-test")
         return runWorkspaceExitTest(QString::fromLocal8Bit(argv[2]));
@@ -268,6 +296,11 @@ int main(int argc, char **argv)
     RepairPathSettings::setOutputDir(output + "/sample-output");
     QDir().mkpath(RepairPathSettings::inputDir());
     if (qEnvironmentVariable("JINSUI_ONLY") == "1") { runJinsuiRestoreTests(output); return 0; }
+    if (qEnvironmentVariable("DATABASE_CLEANUP_ONLY") == "1") {
+        runDatabaseCleanerTests();
+        runDatabaseCleanupWidgetTests();
+        return 0;
+    }
     runCloudBackupRestoreTests();
     if (qEnvironmentVariable("CLOUD_RESTORE_ONLY") == "1") return 0;
     runBakRestoreTests();
@@ -275,6 +308,7 @@ int main(int argc, char **argv)
     runRestoreCompatibilityTests();
     if (qEnvironmentVariable("SQL_RESTORE_COMPATIBILITY_ONLY") == "1") return 0;
     runSqlInstanceTests();
+    if (qEnvironmentVariable("RESTORE_MODULE_ONLY") == "1") { runJinsuiRestoreTests(output); return 0; }
     runDatabaseCleanerTests();
     runDatabaseCleanupWidgetTests();
     QSettings savedTheme(QSettings::defaultFormat(), QSettings::UserScope, "LemonCloud", "LemonWorkTool");

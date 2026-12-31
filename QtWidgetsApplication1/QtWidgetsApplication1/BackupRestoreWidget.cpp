@@ -8,6 +8,7 @@
 #include "XinZhongDaRestoreWidget.h"
 #include "JinsuiRestoreWidget.h"
 #include "LixinRestoreWidget.h"
+#include "RunHengRestoreWidget.h"
 #include "SudaBackupWidget.h"
 #include <QComboBox>
 #include <QEvent>
@@ -39,8 +40,10 @@ BackupRestoreWidget::BackupRestoreWidget(QWidget* parent) : QWidget(parent)
     m_software->addItem(QStringLiteral("金蝶 KIS 专业版"), 26);
     m_software->addItem(QStringLiteral("浪潮"), 27);
     m_software->addItem(QStringLiteral("新中大"), 28);
+    m_software->addItem(QStringLiteral("航天信息 A6（DAT / BAK）"), 35);
     m_software->addItem(QStringLiteral("航天金穗财税通"), 32);
     m_software->addItem(QStringLiteral("利信（LBK 转 MDB）"), 33);
+    m_software->addItem(QStringLiteral("润衡主管会计 / 轻松会计（ACD）"), 36);
     m_software->addItem(QStringLiteral("企友 3E（ZIP / BAK 恢复与控制库重建）"), 34);
     m_software->addItem(QStringLiteral("速达 3000（自动识别版本）"), 19);
     m_software->addItem(QStringLiteral("速达 5000"), 31);
@@ -110,7 +113,9 @@ void BackupRestoreWidget::changeSoftware()
     case 28: attach(new XinZhongDaRestoreWidget(this)); break;
     case 32: attach(new JinsuiRestoreWidget(this)); break;
     case 33: attach(new LixinRestoreWidget(this)); break;
+    case 36: attach(new RunHengRestoreWidget(this)); break;
     case 34: attach(new BakRestoreWidget(this, BakRestoreWidget::Mode::Qiyou3E)); break;
+    case 35: attach(new BakRestoreWidget(this, BakRestoreWidget::Mode::AisinoA6)); break;
     case 19:
     case 31: {
         const bool suda5000 = m_software->currentData().toInt() == 31;

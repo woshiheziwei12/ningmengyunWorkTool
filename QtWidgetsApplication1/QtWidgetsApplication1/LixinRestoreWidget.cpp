@@ -1,6 +1,6 @@
 #include "LixinRestoreWidget.h"
 #include "Common/LixinBackupConverter.h"
-#include "Common/RestorePreferences.h"
+#include "Common/RestoreForm.h"
 #include "Common/repairinputfileutils.h"
 #include <QDesktopServices>
 #include <QDragEnterEvent>
@@ -20,6 +20,7 @@ LixinRestoreWidget::LixinRestoreWidget(QWidget* parent) : QWidget(parent)
     setObjectName("lixinRestorePage");
     setAcceptDrops(true);
     auto* layout = new QVBoxLayout(this);
+    layout->setSpacing(12);
     auto* intro = new QLabel(QStringLiteral("选择或拖入利信单账套 .LBK 备份，生成导账用的两个 MDB 文件。无需安装利信或连接 SQL Server。"), this);
     intro->setWordWrap(true);
     layout->addWidget(intro);
@@ -31,12 +32,16 @@ LixinRestoreWidget::LixinRestoreWidget(QWidget* parent) : QWidget(parent)
         edit = new QLineEdit(this);
         edit->setAcceptDrops(false);
         auto* button = new QPushButton(action, this);
+        button->setProperty("grayButton", true);
         row->addWidget(edit, 1);
         row->addWidget(button);
         form->addRow(label, row);
         return button;
     };
-    auto* browse = addPath(QStringLiteral("备份文件"), m_source, QStringLiteral("选择备份"));
+    auto* browse = addPath(QStringLiteral("备份包"), m_source, QStringLiteral("选择备份"));
+    auto* directory = new RestoreForm::BackupDirectory(this, "lixin", m_source);
+    layout->addWidget(directory);
+    m_source->setPlaceholderText(QStringLiteral("选择或拖入备份包"));
     auto* choose = addPath(QStringLiteral("输出目录"), m_output, QStringLiteral("选择目录"));
     m_source->setObjectName("lixinSource");
     m_output->setObjectName("lixinOutput");
@@ -46,7 +51,7 @@ LixinRestoreWidget::LixinRestoreWidget(QWidget* parent) : QWidget(parent)
     note->setWordWrap(true);
     layout->addWidget(note);
     m_log = new QPlainTextEdit(this);
-    m_log->setReadOnly(true);
+    RestoreForm::configureLog(m_log);
     layout->addWidget(m_log, 1);
 
     auto* actions = new QHBoxLayout;
@@ -55,18 +60,21 @@ LixinRestoreWidget::LixinRestoreWidget(QWidget* parent) : QWidget(parent)
     m_open->setEnabled(false);
     auto* start = new QPushButton(QStringLiteral("转换为 MDB"), this);
     start->setObjectName("lixinConvert");
+    start->setProperty("flatGreen", true);
+    back->setProperty("grayButton", true);
+    m_open->setProperty("grayButton", true);
     actions->addWidget(back);
     actions->addStretch();
     actions->addWidget(m_open);
     actions->addWidget(start);
     layout->addLayout(actions);
     connect(back, &QPushButton::clicked, this, &LixinRestoreWidget::backToMain);
-    connect(browse, &QPushButton::clicked, this, [this]() {
+    connect(browse, &QPushButton::clicked, this, [this, directory]() {
         const auto path = QFileDialog::getOpenFileName(this, QStringLiteral("选择利信备份"),
             RestorePreferences::backupDirectory(), QStringLiteral("利信备份 (*.lbk *.LBK)"));
         if (!path.isEmpty()) {
             m_source->setText(QDir::toNativeSeparators(path));
-            RestorePreferences::setBackupDirectory(QFileInfo(path).absolutePath());
+            directory->save(QFileInfo(path).absolutePath());
         }
     });
     connect(choose, &QPushButton::clicked, this, [this]() {

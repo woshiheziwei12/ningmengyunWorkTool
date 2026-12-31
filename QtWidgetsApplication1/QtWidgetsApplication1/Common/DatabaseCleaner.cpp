@@ -233,7 +233,8 @@ Result removeSelected(const Catalog& confirmed, const Cancel& cancel, const Prog
     SqlSession session(confirmed.target, confirmed.localInstance);
     return removeSelected(session, confirmed, cancel, progress);
 }
-Result removeSelected(Session& session, const Catalog& confirmed, const Cancel& cancel, const Progress& progress)
+Result removeSelected(Session& session, const Catalog& confirmed, const Cancel& cancel, const Progress& progress,
+    Scope scope)
 {
     Result result;
     if (confirmed.databases.isEmpty()) {
@@ -242,6 +243,10 @@ Result removeSelected(Session& session, const Catalog& confirmed, const Cancel& 
     }
     const Catalog current = session.read();
     if (!current.error.isEmpty()) { result.error = current.error; return result; }
+    if (scope == Scope::EntireLocalInstance && !sameCatalog(confirmed, current)) {
+        result.error = QStringLiteral("实例或数据库清单已变化，未清理，请重新确认。");
+        return result;
+    }
     bool matches = confirmed.error.isEmpty() && !confirmed.server.isEmpty()
         && confirmed.server == current.server && confirmed.target == current.target
         && (confirmed.target != Target::Local || confirmed.localInstance == current.localInstance);
@@ -274,6 +279,9 @@ Result removeSelected(Session& session, const Catalog& confirmed, const Cancel& 
     }
     const auto after = session.read();
     if (!after.error.isEmpty()) result.error = QString::fromUtf8(u8"清理后复核失败：%1").arg(after.error);
+    else if (scope == Scope::EntireLocalInstance && (after.target != Target::Local
+        || after.localInstance != confirmed.localInstance || after.server != confirmed.server))
+        result.error = QStringLiteral("清理后无法核对原实例身份。");
     else for (const auto& database : after.databases) result.remaining.append(database.name);
     return result;
 }

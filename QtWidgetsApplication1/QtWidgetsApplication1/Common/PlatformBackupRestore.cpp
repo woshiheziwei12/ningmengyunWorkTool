@@ -1,5 +1,6 @@
 #include "PlatformBackupRestore.h"
 #include "BakBackupRestorer.h"
+#include "SqlBackupCompatibility.h"
 #include "InspurBackupRestorer.h"
 #include "KisProBackupRestorer.h"
 #include "TPlusBackupRestorer.h"
@@ -7,6 +8,7 @@
 #include "XinZhongDaBackupRestorer.h"
 #include "JinsuiBackupRestorer.h"
 #include "logger.h"
+#include <QFileInfo>
 #include <QJsonObject>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -78,6 +80,8 @@ void readRegisteredBackup(PlatformBackupCatalog &catalog, const T3SqlConnection 
     const auto analysis = Restorer::analyze(connection, source, staging, {}, &AppLogger::operation);
     if (!analysis.success) {
         catalog.error = analysis.error;
+        catalog.retryAnotherInstance = analysis.sets.isEmpty()
+            || !SqlBackupCompatibility::error(analysis.sets, analysis.server).isEmpty();
         return;
     }
     const auto mainSet = std::min_element(analysis.sets.cbegin(), analysis.sets.cend(), [](const auto &left, const auto &right) {
@@ -118,11 +122,20 @@ void readRegisteredBackup(PlatformBackupCatalog &catalog, const T3SqlConnection 
     };
 }
 
+bool needsAnotherReader(const BakBackupBatch& batch)
+{
+    return std::any_of(batch.entries.cbegin(), batch.entries.cend(), [](const BakBackupEntry& entry) {
+        return entry.analysis.sets.isEmpty() || (BakBackupRestorer::isRestorable(entry)
+            && !SqlBackupCompatibility::error(entry.analysis.sets, entry.analysis.server).isEmpty());
+    });
+}
+
 // Explicit legacy platforms can still restore a control backup itself.
 void readSuda(PlatformBackupCatalog &catalog, const T3SqlConnection &connection,
               const QString &source, const QString &staging, const SudaPicker &picker)
 {
     const auto batch = BakBackupRestorer::readSuda({connection}, source, staging, {}, &AppLogger::operation);
+    catalog.retryAnotherInstance = needsAnotherReader(batch);
     const auto autoRegister = [picker](const BakBackupEntry& entry) {
         return picker.platform == "suda-3000" || picker.platform == "suda-5000" || ((picker.platform == "suda-3000-pro" || picker.platform == "suda-3000-std" || picker.platform == "suda-5000-pro")
             && !matchesPickerName(picker, entry.analysis.sets.value(0).databaseName));
@@ -131,7 +144,7 @@ void readSuda(PlatformBackupCatalog &catalog, const T3SqlConnection &connection,
     for (int index = 0; index < batch.entries.size(); ++index) {
         const auto &entry = batch.entries.at(index);
         auto row = describe(entry.analysis.sets.value(0), index + 1);
-        row["restorable"] = BakBackupRestorer::isRestorable(entry);
+        row["restorable"] = entry.analysis.success && BakBackupRestorer::isRestorable(entry);
         row["error"] = entry.analysis.error;
         if (autoRegister(entry)) row["automaticEdition"] = true;
         else {
@@ -206,6 +219,8 @@ QString pickerQuery(const QString &platform, const QString &database)
             "FROM cwmaster.dbo.gsdbztxx WHERE gsdbztxx_base=%1").arg(key);
     if (platform == "qiyou3e")
         return QStringLiteral("SELECT Sjkmc+'||'+Ztmc,Ztmc FROM CF3E_Admin.dbo.Zt_Gl WHERE Sjkmc=%1").arg(key);
+    if (platform == "aisino-a6")
+        return QStringLiteral("SELECT DBNAME,ACCNAME FROM acc_sys.dbo.accinfo WHERE DBNAME=%1").arg(key);
     if (platform == "xinzhongda")
         return QStringLiteral("SELECT dwdm,dwmc FROM PUBDATA.dbo.unit WHERE dwdm=%1")
             .arg(T3BackupRestorer::quoteLiteral(database.mid(4, database.size() - 8)));
@@ -243,7 +258,7 @@ bool PlatformBackupRestore::canGroupT3Years(const QVector<T3BackupSet> &sets)
 
 bool PlatformBackupRestore::supports(const QString &platform)
 {
-    return QStringList{"t3", "u8", "tplus", "kis-pro", "inspur", "xinzhongda", "jinsui", "qiyou3e"}.contains(platform) || sudaPicker(platform);
+    return QStringList{"t3", "u8", "tplus", "kis-pro", "inspur", "xinzhongda", "jinsui", "qiyou3e", "aisino-a6"}.contains(platform) || sudaPicker(platform);
 }
 
 PlatformBackupCatalog PlatformBackupRestore::inspect(const QString &platform, const QString &source,
@@ -258,13 +273,17 @@ PlatformBackupCatalog PlatformBackupRestore::inspect(const QString &platform, co
     else if (platform == "kis-pro") readRegisteredBackup<KisProBackupRestorer>(catalog, connection, source, staging);
     else if (platform == "inspur") readRegisteredBackup<InspurBackupRestorer>(catalog, connection, source, staging);
     else if (platform == "xinzhongda") readXinZhongDa(catalog, connection, source);
-    else if (platform == "qiyou3e") {
-        const auto batch = BakBackupRestorer::readQiyou({connection}, source, staging, {}, &AppLogger::operation);
+    else if (platform == "qiyou3e" || platform == "aisino-a6") {
+        const bool a6 = platform == "aisino-a6";
+        const auto batch = a6 ? BakBackupRestorer::readAisinoA6({connection}, source, staging, {}, &AppLogger::operation)
+                              : BakBackupRestorer::readQiyou({connection}, source, staging, {}, &AppLogger::operation);
+        catalog.retryAnotherInstance = needsAnotherReader(batch);
         catalog.error = batch.error;
         for (const auto& entry : batch.entries) {
             auto row = describe(entry.analysis.sets.value(0), catalog.entries.size() + 1);
-            row["file"] = entry.qiyouFileName;
-            row["controlDatabase"] = "CF3E_Admin";
+            row["file"] = a6 ? QFileInfo(entry.sourcePath).fileName() : entry.qiyouFileName;
+            row["controlDatabase"] = a6 ? "acc_sys" : "CF3E_Admin";
+            if (a6 && BakBackupRestorer::isRestorable(entry)) row["accountName"] = entry.a6AccountName();
             row["restorable"] = entry.analysis.success && BakBackupRestorer::isRestorable(entry);
             row["error"] = entry.analysis.error;
             catalog.entries.append(row);

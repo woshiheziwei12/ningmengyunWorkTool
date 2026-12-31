@@ -13,11 +13,33 @@ namespace LemonCapture
     internal sealed class Session : IDisposable
     {
         internal const string Python=@"D:\app\LemonCaptureEngine\Scripts\python.exe";
-        internal static readonly string Certificate=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "LemonCapture","engine","mitmproxy-ca-cert.cer");
+        static readonly string DataFolder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"LemonCapture");
+        internal static readonly string Certificate=Path.Combine(DataFolder,"engine","mitmproxy-ca-cert.cer");
         internal readonly ConcurrentQueue<Record> Pending=new ConcurrentQueue<Record>();
         readonly Process engine=new Process();
-        readonly Process target, network;
+        readonly Action<Session> stateChanged;
+        readonly Stopwatch lifetime=Stopwatch.StartNew();
+        Process target, network;
+        Stopwatch selection;
+        int pid;
+        long loadedMs, sentMs;
+        internal long ReadyMs { get; private set; }
+        internal bool WasWarm { get; private set; }
+        internal string Timings => (WasWarm?"已预热":"选窗时仍在加载")+"  ·  依赖加载 "+loadedMs+" ms\r\n选窗到发送 PID "+sentMs+
+            " ms    ·    启动转发 "+(ReadyMs-sentMs)+" ms    ·    总等待 "+ReadyMs+" ms";
+        internal void SaveTimings()
+        {
+            // Keep only numeric startup metrics for the most recent capture.
+            try {
+                string path=Path.Combine(DataFolder,"last-startup.json");
+                var metrics=new {warm=WasWarm,loadMs=loadedMs,selectToSendMs=sentMs,
+                    forwardMs=ReadyMs-sentMs,selectToReadyMs=ReadyMs};
+                File.WriteAllText(path,new JavaScriptSerializer().Serialize(metrics));
+            } catch(IOException) { } catch(UnauthorizedAccessException) { }
+        }
+        internal bool Expired => lifetime.Elapsed>=TimeSpan.FromMinutes(5);
+        internal volatile bool Loaded;
+        volatile bool sent;
         internal static bool IsBrowser(string name)
         {
             return string.Equals(name,"chrome",StringComparison.OrdinalIgnoreCase)
@@ -75,23 +97,16 @@ namespace LemonCapture
         internal bool Done {get {return engine.HasExited;}}
         internal bool TargetExited {get {return target.HasExited || (network!=null && network.HasExited);}}
         internal int EngineId {get {return engine.Id;}}
-        internal Session(Process app,Process networkService)
+        internal Session(Action<Session> changed)
         {
-            target=app;
-            network=networkService;
-            int pid=app.Id;
+            stateChanged=changed;
             var script=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"engine.py");
             if(!File.Exists(Python) || !File.Exists(script)) throw new FileNotFoundException("缺少调试引擎或 engine.py，请检查安装目录。");
-            if(pid<=4 || pid==Process.GetCurrentProcess().Id || app.HasExited || app.SessionId!=Process.GetCurrentProcess().SessionId)
-                throw new InvalidOperationException("请选择当前登录会话中仍在运行的其他窗口。");
-            if(network!=null && network.HasExited)
-                throw new InvalidOperationException("浏览器网络服务已退出，请重新拖选窗口。");
-            string scope=pid.ToString()+(network==null?"":" "+network.Id);
-            engine.StartInfo=new ProcessStartInfo(Python,"-I -B -u \""+script+"\" "+scope) {
+            engine.StartInfo=new ProcessStartInfo(Python,"-I -B -u \""+script+"\" --standby") {
                 UseShellExecute=false, CreateNoWindow=true,RedirectStandardInput=true,
                 RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8
             };
-            engine.OutputDataReceived+=(s,e)=>Read(e.Data,pid);
+            engine.OutputDataReceived+=(s,e)=>Read(e.Data);
             engine.ErrorDataReceived+=(s,e)=>{
                 // Do not include engine log messages or raw URLs in diagnostics.
                 string line=e.Data??"";
@@ -108,17 +123,54 @@ namespace LemonCapture
                 throw;
             }
         }
-        void Read(string line,int pid)
+        // Ownership of the process handles transfers only after validation.
+        internal void SelectTarget(Process app,Process networkService,Stopwatch elapsed)
+        {
+            if(target!=null || Stopping || Done)
+                throw new InvalidOperationException("调试引擎不可用，请重新选窗。");
+            using(var self=Process.GetCurrentProcess())
+                if(app.Id<=4 || app.Id==self.Id || app.HasExited || app.SessionId!=self.SessionId)
+                    throw new InvalidOperationException("请选择当前登录会话中仍在运行的其他窗口。");
+            if(networkService!=null && networkService.HasExited)
+                throw new InvalidOperationException("浏览器网络服务已退出，请重新拖选窗口。");
+            pid=app.Id;
+            selection=elapsed;
+            WasWarm=Loaded;
+            network=networkService;
+            target=app;
+        }
+        internal void Activate()
+        {
+            if(!Loaded || sent || Stopping || target==null) return;
+            // Recheck the retained handles after a cold start, before authorizing forwarding.
+            if(TargetExited) throw new InvalidOperationException("目标进程已退出，请重新选窗。");
+            var command=Encoding.ASCII.GetBytes(pid.ToString()+(network==null?"":" "+network.Id)+"\n");
+            sentMs=selection.ElapsedMilliseconds;
+            sent=true;
+            engine.StandardInput.BaseStream.Write(command,0,command.Length);
+            engine.StandardInput.BaseStream.Flush();
+        }
+        void Read(string line)
         {
             if (line==null) return;
             switch(line)
             {
-                case "READY": Ready=true; return;
+                case "LOADED":
+                    loadedMs=lifetime.ElapsedMilliseconds;
+                    Loaded=true;
+                    stateChanged(this);
+                    return;
+                case "READY":
+                    if(!sent) return;
+                    ReadyMs=selection.ElapsedMilliseconds;
+                    Ready=true;
+                    stateChanged(this);
+                    return;
                 case "CLIENT_TLS": Warning="目标拒绝 TLS 连接，请检查证书信任或停止抓包。"; return;
                 case "SERVER_TLS": Warning="与服务器的 TLS 连接失败，已保留证书校验。"; return;
                 case "DROPPED": Warning="请求过多，已跳过部分记录。"; return;
             }
-            if(!line.StartsWith("ENTRY ",StringComparison.Ordinal)) return;
+            if(!sent || !line.StartsWith("ENTRY ",StringComparison.Ordinal)) return;
             if(Pending.Count>=100) { Warning="界面繁忙，已跳过部分记录。"; return; }
             try {
                 var parser=new JavaScriptSerializer {MaxJsonLength=CaptureLimits.RecordJson};
@@ -145,7 +197,7 @@ namespace LemonCapture
             }
             if(engine.HasExited) engine.WaitForExit();
             engine.Dispose();
-            target.Dispose();
+            target?.Dispose();
             network?.Dispose();
         }
     }

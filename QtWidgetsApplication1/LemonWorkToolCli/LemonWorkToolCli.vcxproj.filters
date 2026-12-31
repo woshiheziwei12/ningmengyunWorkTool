@@ -40,6 +40,8 @@
     <ClCompile Include="..\QtWidgetsApplication1\Common\WecomDocumentReader.cpp"><Filter>Shared Files</Filter></ClCompile>
     <ClCompile Include="..\QtWidgetsApplication1\Common\WecomSessionStore.cpp"><Filter>Shared Files</Filter></ClCompile>
     <ClInclude Include="..\QtWidgetsApplication1\Common\LixinBackupConverter.h" />
+    <ClInclude Include="..\QtWidgetsApplication1\Common\RunHengBackupConverter.h" />
+    <ClCompile Include="..\QtWidgetsApplication1\Common\RunHengBackupConverter.cpp" />
     <ClCompile Include="..\QtWidgetsApplication1\Common\LixinBackupConverter.cpp" />
     <ClCompile Include="..\QtWidgetsApplication1\Common\access2003converter.cpp"><Filter>Shared Files</Filter></ClCompile>
     <ClCompile Include="..\QtWidgetsApplication1\Common\Jet3Recovery.cpp"><Filter>Shared Files</Filter></ClCompile>

@@ -1,4 +1,5 @@
 #pragma once
+#include "Common/DatabaseCleaner.h"
 #include "Common/U8BackupRestorer.h"
 #include <QWidget>
 #include <atomic>
@@ -34,6 +35,7 @@ protected:
     void showEvent(QShowEvent* event) override;
 private:
     friend void runSqlInstanceTests();
+    friend void runU8CleanupTests();
     T3SqlConnection connectionOptions() const;
     void refreshSharedInput();
     void invalidateAnalysis();
@@ -42,6 +44,10 @@ private:
     void testConnection();
     void analyzeBackup();
     void restoreSelected();
+    struct RestoreRequest;
+    void startRestore(const RestoreRequest& request, const DatabaseCleaner::Catalog& confirmed = {});
+    DatabaseCleaner::OpenLocal m_openLocal = DatabaseCleaner::openLocalSession;
+    std::function<decltype(U8BackupRestorer::restore)> m_restore = U8BackupRestorer::restore;
     QString droppedSource(const QMimeData* data) const;
     QComboBox* m_target;
     QComboBox* m_driver;

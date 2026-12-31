@@ -5,6 +5,11 @@
 #include "TPlusRestoreWidget.h"
 #include "BackupRestoreWidget.h"
 #include <QPointer>
+#include <QPlainTextEdit>
+#include <QElapsedTimer>
+#include <QCoreApplication>
+#include <QTemporaryDir>
+#include <QThread>
 #include "U8RestoreWidget.h"
 #include "KisProRestoreWidget.h"
 #include "InspurRestoreWidget.h"
@@ -116,14 +121,85 @@ void runSqlInstanceTests()
     const QMap<int, QString> pageNames = {{20,"t3RestorePage"},{22,"u8RestorePage"},{25,"tplusRestorePage"},
         {26,"kisProRestorePage"},{27,"inspurRestorePage"},{28,"xinZhongDaRestorePage"},{19,"suda3000RestorePage"},
         {31,"suda5000RestorePage"},{29,"bakRestorePage"},{32,"jinsuiRestorePage"},
-        {33,"lixinRestorePage"},{34,"qiyouRestorePage"}};
+        {33,"lixinRestorePage"},{34,"qiyouRestorePage"},{35,"aisinoA6RestorePage"},{36,"runHengRestorePage"}};
     checkInstance(software && software->count() == pageNames.size() && !software->isEditable(), "one selector with distinct restore options");
+    const auto savedStaging = RestorePreferences::stagingDirectory();
+    QString expectedStaging = savedStaging;
     for (int i = 0; i < software->count(); ++i) {
         software->setCurrentIndex(i);
         const auto pageName = pageNames.value(software->currentData().toInt());
         checkInstance(!pageName.isEmpty(), "each restore option has an expected page");
         auto* page = unified.findChild<QWidget*>(pageName);
         checkInstance(page, qPrintable("software page: " + pageName));
+        const int id = software->currentData().toInt();
+        const bool native = id != 28 && id != 32 && id != 33 && id != 36;
+        QLineEdit* staging = nullptr;
+        for (auto* edit : page->findChildren<QLineEdit*>())
+            if (edit->objectName().endsWith("Staging")) staging = edit;
+        checkInstance(bool(staging) == native, "only native SQL formats need staging");
+        if (staging) {
+            checkInstance(staging->text() == expectedStaging, "all SQL backup pages load the same staging preference");
+            expectedStaging = "D:/test-stage-" + QString::number(id);
+            staging->setText(expectedStaging);
+            checkInstance(RestorePreferences::stagingDirectory() == expectedStaging, "editing staging saves immediately");
+        }
+        bool sharedFolder = false;
+        for (auto* label : page->findChildren<QLabel*>())
+            if (label->objectName().endsWith("SharedInput")) sharedFolder = true;
+        checkInstance(sharedFolder && page->acceptDrops(), "every software has a backup folder and drag/drop");
+        if (id != 33 && id != 36) {
+            QComboBox* target = nullptr;
+            QPushButton* read = nullptr;
+            for (auto* combo : page->findChildren<QComboBox*>())
+                if (combo->objectName().endsWith("TargetServer")) target = combo;
+            for (auto* button : page->findChildren<QPushButton*>())
+                if (button->objectName().endsWith("Analyze") || button->objectName() == "bakRead") read = button;
+            auto* box = page->findChild<QGroupBox*>();
+            auto* layout = page->layout();
+            checkInstance(target && read && box && layout->indexOf(read) >= 0 && layout->indexOf(read) < layout->indexOf(box),
+                "SQL pages read before confirming the instance");
+            const bool localOnly = id == 32 || id == 34 || id == 35;
+            checkInstance((target->findData(SqlTargetSelector::remoteServer()) < 0) == localOnly,
+                "only local-only formats exclude 211");
+            checkInstance(page->findChild<QPushButton*>(target->objectName()+"Scan"), "every SQL format uses the shared scan control");
+        }
+        if (id == 36) {
+            auto* input = page->findChild<QLineEdit*>("runHengSource");
+            auto* output = page->findChild<QLineEdit*>("runHengOutput");
+            auto* start = page->findChild<QPushButton*>("runHengRestore");
+            auto* open = page->findChild<QPushButton*>("runHengOpen");
+            auto* log = page->findChild<QPlainTextEdit*>("runHengLog");
+            checkInstance(input && output && start && open && !open->isEnabled() && log,
+                          "RunHeng file conversion controls");
+            const auto sample = qEnvironmentVariable("RUNHENG_ACD_SAMPLE");
+            if (!sample.isEmpty()) {
+                QTemporaryDir temp;
+                checkInstance(temp.isValid(), "RunHeng test directory");
+                input->setText(sample);
+                output->setText(temp.path());
+                auto wait = [&] {
+                    QElapsedTimer timer;
+                    timer.start();
+                    while (page->property("sessionBusyRunHeng").toBool() && timer.elapsed() < 60000) {
+                        QCoreApplication::processEvents();
+                        QThread::msleep(10);
+                    }
+                    checkInstance(software->isEnabled() && start->isEnabled(), "restore ended and unblocked");
+                };
+                start->click();
+                checkInstance(!software->isEnabled() && !input->isEnabled(), "restore busy");
+                start->click();
+                wait();
+                checkInstance(!open->isEnabled() && QDir(temp.path()).isEmpty(), "cancel publishes nothing");
+                start->click();
+                wait();
+                const auto db = temp.filePath(QFileInfo(sample).completeBaseName() + "_RunHeng/rhsj/Rhzw01.db");
+                checkInstance(open->isEnabled() && QFileInfo(db).size() > 0, qPrintable(log->toPlainText()));
+                input->clear();
+                checkInstance(!open->isEnabled() && log->toPlainText().isEmpty(), "input invalidates result");
+                qInfo() << "PASS: RunHeng cancellation, conversion and result invalidation";
+            }
+        }
         QPointer<QWidget> previous(page);
         page->setProperty("sessionBusyTest", true);
         checkInstance(!software->isEnabled(), "software switch disabled immediately during work");
@@ -134,6 +210,7 @@ void runSqlInstanceTests()
         software->setCurrentIndex((i + 1) % software->count());
         checkInstance(previous.isNull(), "switch discards old backup analysis and form");
     }
+    RestorePreferences::setStagingDirectory(savedStaging);
     unified.selectSoftware(20);
     SqlTargetSelector::populate(unified.findChild<QComboBox*>("t3TargetServer"), {});
     checkInstance(!unified.findChild<QPushButton*>("t3TestConnection")->isEnabled()

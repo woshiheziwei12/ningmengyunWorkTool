@@ -108,6 +108,34 @@ inline QVector<T3SqlConnection> candidates(const T3SqlConnection& current, const
     return result;
 }
 
+// Logical imports build tables with multi-row INSERTs. They have no native
+// backup header and only need a reachable SQL Server 2008 or later.
+struct LogicalMatch {
+    QString endpoint;
+    QString version;
+    QString error;
+};
+inline LogicalMatch matchLogical(const QVector<T3SqlConnection>& candidates,
+    const T3BackupRestorer::Cancel& cancel = {},
+    const std::function<bool(const T3SqlConnection&, T3ServerInfo*, QString*)>& probe = T3BackupRestorer::testConnection)
+{
+    QStringList failures;
+    for (const auto& candidate : candidates) {
+        if (cancel && cancel()) break;
+        T3ServerInfo info;
+        QString reason;
+        if (probe(candidate, &info, &reason)) {
+            if (cancel && cancel()) break;
+            if (SqlBackupCompatibility::engineVersion(info.version) >= 1000)
+                return {candidate.server, info.version, {}};
+            reason = QStringLiteral("版本 %1 不满足要求").arg(info.version);
+        }
+        failures.append(candidate.server + QStringLiteral("：") + reason);
+    }
+    return {{}, {}, cancel && cancel() ? QStringLiteral("已取消实例匹配。")
+        : QStringLiteral("未找到可连接的 SQL Server 2008 或更高版本实例。") + failures.join('\n')};
+}
+
 // Only probes and reads headers/packages. There is deliberately no restore,
 // backup or upgrade callback. The user starts the eventual restore separately.
 template<class Analysis>
@@ -150,6 +178,7 @@ Analysis read(const QVector<T3SqlConnection>& candidates, const QString& source,
         result = analyze(options, source, staging.value(options.server), cancel, progress,
             preferRemoteAgent && options.server == SqlServer211::endpoint());
         if (stopped()) break;
+        if (!result.server.version.isEmpty() && result.server.databaseVersion > 0) info = result.server;
         if (!result.sets.isEmpty()) knownSets = result.sets;
         result.compatibilityMessage = SqlBackupCompatibility::summary(knownSets);
         report(result.compatibilityMessage);

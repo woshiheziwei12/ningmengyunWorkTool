@@ -10,8 +10,8 @@ constexpr int FileIdleTimeoutMs = 10 * 60 * 1000;
 constexpr int RequestTimeoutMs = 6 * FileTimeoutMs;
 constexpr int CliTimeoutMs = RequestTimeoutMs + 10000;
 
-// Blocking operations. The desktop runs one job at a time off the GUI thread.
-using Progress = std::function<void(int, int)>;
+// Blocking operations. Report only the stage and counts, never file names or URLs.
+using Progress = std::function<void(const QString &)>;
 // Internal only. No caller-supplied URLs, local paths or cookies are accepted on the pipe.
 using PersonalRequest = std::function<QJsonObject(const QJsonObject &)>;
 QJsonObject execute(const QJsonObject &request, Progress progress = {}, PersonalRequest personal = {});

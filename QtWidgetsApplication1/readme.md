@@ -13,6 +13,7 @@ Windows / Qt 桌面工具、命令行工具与 Chrome 扩展，提供账套备�
 | `Tests/` | C++、界面与辅助脚本测试；数据库实测需显式提供样本 |
 | `Tools/` | 维护脚本、隔离构建入口和企业微信文档读取客户端 |
 | `docs/` | 全局规则、模块设计、操作和验证说明 |
+| [恢复备份包](docs/backup-restore.md) | 各软件的页面流程、实例匹配、共享暂存目录和专属功能 |
 
 纳入标准和本机配置见 [仓库内容管理](docs/repository-layout.md)。业务词汇见 [CONTEXT.md](CONTEXT.md)，当前跨模块行为以 [全局规则](docs/global-rules.md) 为准。
 

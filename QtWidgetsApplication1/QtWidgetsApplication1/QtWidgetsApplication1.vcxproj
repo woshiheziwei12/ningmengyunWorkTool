@@ -154,6 +154,8 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="Common\RestorePreferences.h" />
+    <ClInclude Include="Common\RestoreForm.h" />
+    <ClInclude Include="Common\LogicalRestoreTarget.h" />
     <ClInclude Include="Common\SqlRestoreRouting.h" />
     <ClInclude Include="Common\SqlBackupCompatibility.h" />
     <ClInclude Include="Common\SqlServer211.h" />
@@ -275,9 +277,13 @@
     <ClCompile Include="Common\subjectmergeengine.cpp" />
     <ClCompile Include="Common\importpackageuploader.cpp" />
     <ClCompile Include="Common\importpackagehistory.cpp" />
+    <QtMoc Include="RunHengRestoreWidget.h" />
+    <ClCompile Include="RunHengRestoreWidget.cpp" />
     <QtMoc Include="LixinRestoreWidget.h" />
     <ClCompile Include="LixinRestoreWidget.cpp" />
     <ClInclude Include="Common\LixinBackupConverter.h" />
+    <ClInclude Include="Common\RunHengBackupConverter.h" />
+    <ClCompile Include="Common\RunHengBackupConverter.cpp" />
     <ClInclude Include="Common\QiyouBackupArchive.h" />
     <ClCompile Include="Common\LixinBackupConverter.cpp">
       <MultiProcessorCompilation>false</MultiProcessorCompilation>
@@ -322,6 +328,7 @@
           Condition="!Exists('$(OutDir)WecomDocuments.json')" />
   </Target>
   <Import Project="..\Tools\JetRecovery\BuildJetRecovery.targets" />
+  <Import Project="ThirdParty\RunHeng\DeployRunHeng.targets" />
   <Target Name="DeployLocalSqlConfiguration" AfterTargets="Build" Condition="Exists('$(MSBuildProjectDirectory)\SqlServer211.local.json') and '$(CopyLocalSqlConfiguration)' == 'true'">
     <Copy SourceFiles="$(MSBuildProjectDirectory)\SqlServer211.local.json" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>

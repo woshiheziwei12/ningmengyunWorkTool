@@ -12,6 +12,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QMutex>
+#include <QRegularExpression>
 #include <QSet>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -124,6 +125,13 @@ QString eligibility(const BakBackupEntry& entry)
     if (entry.mediaFamilyCount != 1) return QString::fromUtf8(u8"分卷或多设备备份不能按单个 BAK 恢复，请提供单文件完整备份。");
     if (entry.damaged) return QString::fromUtf8(u8"备份头标记备份已损坏，禁止恢复。");
     const auto& set = entry.analysis.sets.first();
+    if (entry.aisinoA6) {
+        if (!set.databaseName.startsWith("A6", Qt::CaseInsensitive))
+            return QStringLiteral("原库名不以 A6 开头，未识别为航天 A6 业务库。");
+        const QString name = entry.a6AccountName();
+        if (name.size() > 255 || name.contains(QChar(0)) || name.contains('\r') || name.contains('\n'))
+            return QStringLiteral("航天 A6 备份中的账套名称无效。");
+    }
     if (set.backupSetId.isEmpty() || set.position <= 0 || set.databaseName.isEmpty()) return QString::fromUtf8(u8"备份身份信息不完整，禁止恢复。");
     if (systemDatabase(set.databaseName)) return QString::fromUtf8(u8"此入口不支持恢复 SQL Server 系统数据库。");
     if (!SqlBackupCompatibility::known(set)) return QString::fromUtf8(u8"无法确认备份来源版本，禁止恢复。");
@@ -164,6 +172,8 @@ QVector<BakBackupEntry> readHeaders(QSqlDatabase& db, const QString& source, con
         set.softwareVersionMajor = value("SoftwareVersionMajor").toInt(); set.softwareVersionMinor = value("SoftwareVersionMinor").toInt();
         entry.softwareVersionBuild = value("SoftwareVersionBuild").toInt(); entry.compatibilityLevel = value("CompatibilityLevel").toInt();
         entry.backupType = value("BackupType").toInt(); entry.backupTypeDescription = value("BackupTypeDescription").toString();
+        if (columns.indexOf("BackupDescription") >= 0)
+            entry.backupDescription = value("BackupDescription").toString().trimmed();
         entry.damaged = value("IsDamaged").toBool(); entry.mediaFamilyCount = families; entry.mediaSetId = mediaId;
         entry.analysis.sets.append(set); entry.analysis.server = info; entry.analysis.preparedPath = prepared;
         entry.analysis.preparedServer = options.server; entry.analysis.targetServer = options.server; entry.analysis.stagingFile = lease;
@@ -176,16 +186,16 @@ QVector<BakBackupEntry> readHeaders(QSqlDatabase& db, const QString& source, con
     return result;
 }
 RemoteTransferredFile stage(const T3SqlConnection& options, const QString& source, QString directory,
-    const Cancel& cancel, const Progress& progress)
+    const Cancel& cancel, const Progress& progress, bool useAgent)
 {
     RemoteTransferredFile result;
     directory = SqlServer211::stagingDirectory(options.server, directory);
     if (local(options.server)) {
-        if (directory.isEmpty()) directory = "D:/Backup";
+        if (directory.isEmpty()) directory = SqlServer211::localStagingRoot();
     } else if (!unc(directory)) {
         result.error = QString::fromUtf8(u8"远程恢复需要双方可访问的 UNC 共享暂存目录。"); return result;
     }
-    return SqlRestoreRouting::copyPreparedFile(options, source, directory, true, cancel, progress);
+    return SqlRestoreRouting::copyPreparedFile(options, source, directory, useAgent, cancel, progress);
 }
 bool unchanged(const BakBackupEntry& entry)
 {
@@ -199,7 +209,8 @@ bool sameBackup(const BakBackupEntry& saved, const BakBackupEntry& actual)
 {
     if (!eligibility(actual).isEmpty() || saved.analysis.sets.size() != 1) return false;
     const auto& before = saved.analysis.sets.first(); const auto& now = actual.analysis.sets.first();
-    return actual.mediaSetId == saved.mediaSetId && now.position == before.position
+    return (!saved.aisinoA6 || actual.backupDescription == saved.backupDescription)
+        && actual.mediaSetId == saved.mediaSetId && now.position == before.position
         && now.backupSetId == before.backupSetId && now.databaseName == before.databaseName
         && now.databaseVersion == before.databaseVersion && now.backupDate == before.backupDate
         && now.softwareVersionMajor == before.softwareVersionMajor && now.softwareVersionMinor == before.softwareVersionMinor
@@ -243,10 +254,42 @@ bool BakBackupRestorer::isSupportedHeader(const QByteArray& header)
 }
 
 BakBackupBatch BakBackupRestorer::read(const QVector<T3SqlConnection>& candidates, const QString& source,
-    const QString& stagingDirectory, const Cancel& cancel, const Progress& progress)
+    const QString& stagingDirectory, const Cancel& cancel, const Progress& progress, bool useAgent)
 {
     BakBackupBatch result;
     const auto files = discoverFiles(source, &result.error); if (files.isEmpty()) return result;
+    return readFiles(candidates, files, stagingDirectory, cancel, progress, useAgent);
+}
+
+BakBackupBatch BakBackupRestorer::readAisinoA6(const QVector<T3SqlConnection>& candidates, const QString& source,
+    const QString& stagingDirectory, const Cancel& cancel, const Progress& progress)
+{
+    BakBackupBatch result;
+    const QFileInfo file(source);
+    if (!file.isFile() || !QStringList{"dat", "bak"}.contains(file.suffix().toLower())) {
+        result.error = QStringLiteral("请选择航天 A6 的 DAT 或 BAK 备份文件。");
+        return result;
+    }
+    QVector<T3SqlConnection> locals;
+    for (const auto& candidate : candidates)
+        if (local(candidate.server) && candidate.windowsAuthentication) locals.append(candidate);
+    if (locals.isEmpty() || unc(file.absoluteFilePath())) {
+        result.error = QStringLiteral("航天 A6 仅支持本机 SQL Server 和本地备份。");
+        return result;
+    }
+    result = readFiles(locals, {file.absoluteFilePath()}, stagingDirectory, cancel, progress, false);
+    for (auto& entry : result.entries) {
+        entry.aisinoA6 = true;
+        const auto error = eligibility(entry);
+        if (!error.isEmpty()) failTarget(entry, error);
+    }
+    return result;
+}
+
+BakBackupBatch BakBackupRestorer::readFiles(const QVector<T3SqlConnection>& candidates, const QStringList& files,
+    const QString& stagingDirectory, const Cancel& cancel, const Progress& progress, bool useAgent)
+{
+    BakBackupBatch result;
     struct Reader { T3SqlConnection options; T3ServerInfo info; };
     QVector<Reader> readers; QStringList failures;
     // Local readers first; querying a remote instance is unnecessary when a local reader works.
@@ -263,6 +306,8 @@ BakBackupBatch BakBackupRestorer::read(const QVector<T3SqlConnection>& candidate
         }
         if (!readers.isEmpty() || stopped(cancel)) break;
     }
+    // Prefer the current/default destination, even if a newer server reads the header.
+    const auto destinations = readers;
     std::stable_sort(readers.begin(), readers.end(), [](const Reader& a, const Reader& b) {
         return SqlBackupCompatibility::engineVersion(a.info.version) > SqlBackupCompatibility::engineVersion(b.info.version);
     });
@@ -292,7 +337,7 @@ BakBackupBatch BakBackupRestorer::read(const QVector<T3SqlConnection>& candidate
             const bool canUseOriginal = (local(reader.options.server) || unc(file))
                 && existsOnServer(session.db, file, &error);
             if (!canUseOriginal) {
-                if (staged.serverPath.isEmpty()) staged = stage(reader.options, file, stagingDirectory, cancel, progress);
+                if (staged.serverPath.isEmpty()) staged = stage(reader.options, file, stagingDirectory, cancel, progress, useAgent);
                 if (!staged.error.isEmpty()) { errors.append(redact(staged.error, reader.options)); continue; }
                 prepared = staged.serverPath; lease = staged.job;
             }
@@ -300,7 +345,15 @@ BakBackupBatch BakBackupRestorer::read(const QVector<T3SqlConnection>& candidate
             if (!entries.isEmpty()) break;
             errors.append(reader.options.server + ": " + redact(error, reader.options));
         }
-        if (!entries.isEmpty()) result.entries += entries;
+        if (!entries.isEmpty()) {
+            for (auto& entry : entries) {
+                if (!isRestorable(entry)) continue;
+                for (const auto& target : destinations)
+                    if (SqlBackupCompatibility::error(entry.analysis.sets, target.info).isEmpty())
+                        entry.compatibleInstances.append(target.options.server);
+            }
+            result.entries += entries;
+        }
         else {
             if (failed.readError.isEmpty()) failed.readError = stopped(cancel) ? QString::fromUtf8(u8"已取消读取。"): readers.isEmpty()
                 ? QString::fromUtf8(u8"没有可读取备份头的 SQL Server 实例。%1").arg(failures.join("\n")) : errors.join("\n");
@@ -314,14 +367,14 @@ BakBackupBatch BakBackupRestorer::read(const QVector<T3SqlConnection>& candidate
 }
 
 BakBackupBatch BakBackupRestorer::validateTarget(const BakBackupBatch& batch, const T3SqlConnection& options,
-    const QString& stagingDirectory, const Cancel& cancel, const Progress& progress)
+    const QString& stagingDirectory, const Cancel& cancel, const Progress& progress, bool useAgent)
 {
     BakBackupBatch result = batch; result.error.clear(); result.stopped = false;
     result.targetEndpoint = options.server;
     result.targetInfo = {};
-    if (!local(options.server) || unc(stagingDirectory)) {
-        for (const auto& entry : batch.entries) if (!entry.qiyouFileName.isEmpty()) {
-            result.error = QStringLiteral("企友 3E 仅支持本地实例和本地暂存目录。");
+    if (!local(options.server) || !options.windowsAuthentication) {
+        for (const auto& entry : batch.entries) if (entry.needsLocalPicker()) {
+            result.error = QStringLiteral("此备份仅支持本机 SQL Server 和 Windows 身份验证。");
             for (auto& row : result.entries) failTarget(row, result.error);
             return result;
         }
@@ -348,7 +401,7 @@ BakBackupBatch BakBackupRestorer::validateTarget(const BakBackupBatch& batch, co
             const QString key = pathKey(entry.sourcePath);
             if (!copies.contains(key)) {
                 report(progress, QString::fromUtf8(u8"为目标实例准备备份：%1").arg(QFileInfo(entry.sourcePath).fileName()));
-                copies.insert(key, stage(options, entry.sourcePath, stagingDirectory, cancel, progress));
+                copies.insert(key, stage(options, entry.sourcePath, stagingDirectory, cancel, progress, useAgent));
             }
             const auto copy = copies.value(key);
             if (!copy.error.isEmpty()) { failTarget(entry, redact(copy.error, options)); continue; }
@@ -362,13 +415,17 @@ BakBackupBatch BakBackupRestorer::validateTarget(const BakBackupBatch& batch, co
     return result;
 }
 
-BakBackupBatch BakBackupRestorer::matchSudaTarget(const BakBackupBatch& batch, const QVector<T3SqlConnection>& candidates,
-    const QString& stagingDirectory, const Cancel& cancel, const Progress& progress)
+BakBackupBatch BakBackupRestorer::matchTarget(const BakBackupBatch& batch, const QVector<T3SqlConnection>& candidates,
+    const QString& stagingDirectory, const Cancel& cancel, const Progress& progress, bool useAgent)
 {
     BakBackupBatch first = batch;
     QVector<T3BackupSet> sets;
     for (const auto& entry : batch.entries)
         if (isRestorable(entry)) sets.append(entry.analysis.sets.first());
+    if (sets.isEmpty()) {
+        if (first.error.isEmpty()) first.error = QStringLiteral("没有可恢复的完整备份，请检查清单中的原因。");
+        return first;
+    }
     const auto versions = SqlRestoreRouting::cachedVersions(candidates);
     QStringList failures;
     for (int i = 0; i < candidates.size() && !stopped(cancel); ++i) {
@@ -378,11 +435,10 @@ BakBackupBatch BakBackupRestorer::matchSudaTarget(const BakBackupBatch& batch, c
             failures.append(QStringLiteral("%1：版本 %2 不兼容。").arg(options.server, version));
             continue;
         }
-        report(progress, QStringLiteral("校验速达恢复实例 %1……").arg(options.server));
-        auto checked = validateTarget(batch, options, stagingDirectory, cancel, progress);
+        report(progress, QStringLiteral("校验恢复实例 %1……").arg(options.server));
+        auto checked = validateTarget(batch, options, stagingDirectory, cancel, progress, useAgent);
         if (i == 0) first = checked;
         if (stopped(cancel)) break;
-        if (sets.isEmpty()) return checked;
         QString reason = checked.error;
         if (reason.isEmpty()) reason = SqlBackupCompatibility::error(sets, checked.targetInfo);
         if (reason.isEmpty()) {
@@ -404,6 +460,13 @@ BakBackupBatch BakBackupRestorer::matchSudaTarget(const BakBackupBatch& batch, c
         failures.append(options.server + QStringLiteral("：") + reason);
     }
     first.stopped = stopped(cancel);
+    // A directory can mix SQL Server 2000 and recent backups with no common
+    // engine. Keep individually usable rows on the current instance.
+    if (!first.stopped && std::any_of(first.entries.cbegin(), first.entries.cend(),
+            [](const BakBackupEntry& entry) { return entry.analysis.success; }) && !first.targetEndpoint.isEmpty()) {
+        report(progress, QStringLiteral("没有同时兼容全部备份的实例，已保留当前实例可恢复的项目，请按版本分批恢复。"));
+        return first;
+    }
     first.error = first.stopped ? QStringLiteral("已取消匹配恢复实例。")
         : QStringLiteral("未找到可直接恢复此备份的实例。") + SqlBackupCompatibility::summary(sets)
             + QStringLiteral("\n") + failures.join('\n');
@@ -419,8 +482,8 @@ BakBackupBatch BakBackupRestorer::readQiyou(const QVector<T3SqlConnection>& cand
     QVector<T3SqlConnection> locals;
     for (const auto& candidate : candidates)
         if (local(candidate.server) && candidate.windowsAuthentication) locals.append(candidate);
-    if (locals.isEmpty() || unc(stagingDirectory)) {
-        result.error = QStringLiteral("企友 3E 仅支持本地 SQL Server 和本机暂存目录。");
+    if (locals.isEmpty()) {
+        result.error = QStringLiteral("企友 3E 仅支持本机 SQL Server 和 Windows 身份验证。");
         return result;
     }
     const QFileInfo input(source);
@@ -459,7 +522,7 @@ BakBackupBatch BakBackupRestorer::readQiyou(const QVector<T3SqlConnection>& cand
 }
 
 BakBackupBatch BakBackupRestorer::readSuda(const QVector<T3SqlConnection>& candidates, const QString& source,
-    const QString& stagingDirectory, const Cancel& cancel, const Progress& progress)
+    const QString& stagingDirectory, const Cancel& cancel, const Progress& progress, bool useAgent)
 {
     BakBackupBatch result;
     QFile input(source);
@@ -470,7 +533,7 @@ BakBackupBatch BakBackupRestorer::readSuda(const QVector<T3SqlConnection>& candi
     const bool native = isSupportedHeader(input.peek(8));
     input.close();
     if (native && QFileInfo(source).suffix().compare("bak", Qt::CaseInsensitive) == 0)
-        return read(candidates, source, stagingDirectory, cancel, progress);
+        return read(candidates, source, stagingDirectory, cancel, progress, useAgent);
     auto temp = std::make_shared<QTemporaryDir>();
     if (!temp->isValid()) { result.error = temp->errorString(); return result; }
     const QString unpacked = temp->filePath(QFileInfo(source).completeBaseName() + ".bak");
@@ -482,7 +545,7 @@ BakBackupBatch BakBackupRestorer::readSuda(const QVector<T3SqlConnection>& candi
             16ULL * 1024 * 1024 * 1024, cancel);
         if (!decoded.success) { result.error = QString::fromUtf8(decoded.error.c_str()); return result; }
     }
-    result = read(candidates, unpacked, stagingDirectory, cancel, progress);
+    result = read(candidates, unpacked, stagingDirectory, cancel, progress, useAgent);
     result.unpackedSource = temp;
     return result;
 }
@@ -490,7 +553,7 @@ BakBackupBatch BakBackupRestorer::readSuda(const QVector<T3SqlConnection>& candi
 // A repeat run may repair the picker without restoring the business database.
 // Sibling accounts can have the same family GUID, so require the latest full
 // restore for this exact target to match the selected backup set as well.
-static bool sameQiyouRestore(QSqlDatabase& db, const QString& database, const QString& backupId)
+static bool sameFullRestore(QSqlDatabase& db, const QString& database, const QString& backupId)
 {
     QSqlQuery query(db);
     const auto id = QUuid(backupId);
@@ -547,6 +610,66 @@ static QString registerQiyou(QSqlDatabase& db, const QString& database)
         || !query.next() || query.value(0).toString() != database + "||" + company)
         return QStringLiteral("控制库回读失败或已有同库不同名的登记，未覆盖原记录。");
     return {};
+}
+
+// The importer selects DBNAME, ACCNAME in acc_sys, then reads the GL start
+// period from the selected database. A DAT file contains only that business DB.
+static QString checkA6Control(QSqlDatabase& db, const QString& database, const QString& account, bool write)
+{
+    QSqlQuery query(db);
+    if (!query.exec("SELECT DB_ID(N'acc_sys')") || !query.next())
+        return QStringLiteral("无法检查 acc_sys 控制库。") + query.lastError().text();
+    const bool create = query.value(0).isNull();
+    query.finish();
+    QString error;
+    if (create) {
+        if (!write) return {};
+        if (!execute(db, "CREATE DATABASE [acc_sys]", &error)
+            || !execute(db, "CREATE TABLE acc_sys.dbo.accinfo (DBNAME nvarchar(128) NOT NULL,"
+                " ACCNAME nvarchar(255) NOT NULL, CONSTRAINT PK_LemonWorkTool_A6 PRIMARY KEY(DBNAME))", &error))
+            return error;
+    }
+    const auto key = literal(database);
+    const auto select = "SELECT TOP 2 DBNAME,ACCNAME FROM acc_sys.dbo.accinfo WHERE DBNAME=" + key;
+    if (!query.exec(select))
+        return QStringLiteral("已有 acc_sys 无法读取账套列表，未修改。") + query.lastError().text();
+    if (query.next()) {
+        const bool match = query.value(0).toString() == database && query.value(1).toString() == account;
+        if (!match || query.next() || query.lastError().isValid())
+            return QStringLiteral("acc_sys 已有同库名的不同登记或重复记录，拒绝覆盖。");
+        return {};
+    }
+    if (query.lastError().isValid()) return query.lastError().text();
+    query.finish();
+    // An existing vendor system may require more columns or other tables.
+    if (!query.exec("SELECT 1 FROM acc_sys.sys.key_constraints WHERE name=N'PK_LemonWorkTool_A6'"
+                    " AND parent_object_id=OBJECT_ID(N'acc_sys.dbo.accinfo',N'U')") || !query.next())
+        return QStringLiteral("已有 acc_sys 非本工具创建或结构不匹配，未写入。");
+    query.finish();
+    if (!write) return {};
+    if (!execute(db, "INSERT INTO acc_sys.dbo.accinfo (DBNAME,ACCNAME) VALUES (" + key + "," + literal(account) + ")", &error))
+        return error;
+    if (!query.exec(select) || !query.next() || query.value(0).toString() != database || query.value(1).toString() != account)
+        return QStringLiteral("航天 A6 账套登记回读失败。") + query.lastError().text();
+    return {};
+}
+
+static QString registerLocalAccount(QSqlDatabase& db, const BakBackupEntry& entry, const QString& database)
+{
+    if (!entry.aisinoA6) return registerQiyou(db, database);
+    const auto business = identifier(database);
+    QSqlQuery query(db);
+    if (!query.exec("SELECT COUNT(*) FROM " + business +
+                    ".sys.tables WHERE schema_id=1 AND name IN ('CO_SysInit','GL_Account','GL_Voucher','GL_VoucherLine')")
+        || !query.next() || query.value(0).toInt() != 4)
+        return QStringLiteral("未确认航天 A6 总账初始化表、科目表和凭证表，未登记。") + query.lastError().text();
+    query.finish();
+    if (!query.exec("SELECT TOP 2 iInitYear,iInitMonth FROM " + business + ".dbo.CO_SysInit WHERE cSubSysCode='GL'")
+        || !query.next() || !QDate::isValid(query.value(0).toInt(), query.value(1).toInt(), 1)
+        || query.next() || query.lastError().isValid())
+        return QStringLiteral("CO_SysInit 未提供唯一有效的总账启用年月，未登记。") + query.lastError().text();
+    query.finish();
+    return checkA6Control(db, database, entry.a6AccountName(), true);
 }
 
 static void registerSudaAccount(QSqlDatabase& db, T3RestoreItem& item, bool suda5000)
@@ -608,6 +731,10 @@ QString BakBackupRestorer::validateSelections(const BakBackupBatch& batch, const
         if (name.trimmed().isEmpty() || name != name.trimmed() || name.size() > 128
             || name.contains(QChar(0)) || name.contains('\n') || name.contains('\r')) return QString::fromUtf8(u8"目标数据库名为空、过长或包含无效字符。");
         if (systemDatabase(name)) return QString::fromUtf8(u8"不能恢复到 SQL Server 系统数据库。");
+        // The A6 exporter interpolates the picker key into its ACCNAME query.
+        if (entry.aisinoA6 && (name.compare("acc_sys", Qt::CaseInsensitive) == 0
+            || !QRegularExpression(QStringLiteral("^[\\p{L}_][\\p{L}\\p{N}_]*$")).match(name).hasMatch()))
+            return QStringLiteral("航天 A6 业务库名须以字母、汉字或下划线开头，仅含字母、汉字、数字和下划线，不能使用 acc_sys。");
         if (!entry.qiyouFileName.isEmpty() && (name.compare("CF3E_Admin", Qt::CaseInsensitive) == 0 || name.contains("||")))
             return QStringLiteral("企友业务库名不能使用 CF3E_Admin 或包含 ||。");
         const QString backupKey = pathKey(entry.sourcePath) + '|' + QString::number(set.position);
@@ -628,9 +755,9 @@ T3RestoreResult BakBackupRestorer::restore(const T3SqlConnection& options, const
     const auto perform = [&]() {
         result.error = validateSelections(batch, selections); if (!result.error.isEmpty()) return;
         for (const auto& selection : selections) {
-            if (!batch.entries.at(selection.entryIndex).qiyouFileName.isEmpty()
+            if (batch.entries.at(selection.entryIndex).needsLocalPicker()
                 && (!local(options.server) || !options.windowsAuthentication || unc(dataDirectory) || unc(logDirectory))) {
-                result.error = QStringLiteral("企友 3E 仅支持本机 Windows 身份验证和本地目录。");
+                result.error = QStringLiteral("此备份仅支持本机 Windows 身份验证和本地目录。");
                 return;
             }
         }
@@ -673,12 +800,16 @@ T3RestoreResult BakBackupRestorer::restore(const T3SqlConnection& options, const
             const bool exists = !query.value(0).isNull();
             query.finish();
             if (exists) {
-                if (!entry.qiyouFileName.isEmpty() && sameQiyouRestore(session.db, selection.targetDatabase, saved.backupSetId)) {
+                if (entry.needsLocalPicker() && sameFullRestore(session.db, selection.targetDatabase, saved.backupSetId)) {
                     commands.append(QString()); // control registration only
                     continue;
                 }
                 result.error = QString::fromUtf8(u8"目标数据库已存在，拒绝覆盖：%1").arg(selection.targetDatabase);
                 return;
+            }
+            if (entry.aisinoA6) {
+                result.error = checkA6Control(session.db, selection.targetDatabase, entry.a6AccountName(), false);
+                if (!result.error.isEmpty()) return;
             }
             if (!query.exec(QStringLiteral("RESTORE FILELISTONLY FROM DISK=%1 WITH FILE=%2").arg(disk(entry.analysis.preparedPath)).arg(saved.position))) {
                 result.error = query.lastError().text(); return;
@@ -724,9 +855,9 @@ T3RestoreResult BakBackupRestorer::restore(const T3SqlConnection& options, const
             }
             if (commands.at(i).isEmpty()) {
                 report(progress, QStringLiteral("已确认 %1 来自同一备份，仅核对或补建控制库。").arg(item.database));
-                if (entry.qiyouFileName.isEmpty() || !sameQiyouRestore(session.db, item.database, entry.analysis.sets.first().backupSetId))
+                if (!entry.needsLocalPicker() || !sameFullRestore(session.db, item.database, entry.analysis.sets.first().backupSetId))
                     item.error = QStringLiteral("目标业务库身份已变化，停止登记。");
-                else item.error = registerQiyou(session.db, item.database);
+                else item.error = registerLocalAccount(session.db, entry, item.database);
                 item.success = item.error.isEmpty();
                 result.items.append(item);
                 if (!item.success) { result.error = item.error; return; }
@@ -748,9 +879,11 @@ T3RestoreResult BakBackupRestorer::restore(const T3SqlConnection& options, const
                     item.error += QString::fromUtf8(u8"\n目标数据库当前状态：%1；已保留，请检查后处理。").arg(state.value(0).toString());
                 else item.error += QString::fromUtf8(u8"\n恢复未完成；请检查目标实例是否留下数据库或文件。");
             }
-            if (item.success && !entry.qiyouFileName.isEmpty()) {
-                const auto problem = registerQiyou(session.db, item.database);
-                if (problem.isEmpty()) report(progress, QStringLiteral("已登记并回读 CF3E_Admin：%1").arg(item.database));
+            if (item.success && entry.needsLocalPicker()) {
+                const auto problem = registerLocalAccount(session.db, entry, item.database);
+                if (problem.isEmpty()) report(progress, entry.aisinoA6
+                    ? QStringLiteral("已登记并回读 acc_sys：%1（%2）").arg(entry.a6AccountName(), item.database)
+                    : QStringLiteral("已登记并回读 CF3E_Admin：%1").arg(item.database));
                 else {
                     item.success = false;
                     item.error = QStringLiteral("业务库 %1 已恢复并保留，登记失败：%2").arg(item.database, problem);

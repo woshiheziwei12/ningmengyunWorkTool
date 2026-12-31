@@ -6,8 +6,137 @@
 #include <QDebug>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QDateEdit>
+#include <QElapsedTimer>
+#include <QLabel>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QTableWidget>
+#include <QTabWidget>
 
 #define REQUIRE(test) do { if (!(test)) { qCritical("Failed at line %d: %s",__LINE__,#test); std::exit(1); } } while (false)
+
+// Keep the CLI issue request in flight while the user opens the daily search.
+class SlowDocument final : public WecomBrowser
+{
+public:
+    bool hasSavedSession() const override { return true; }
+    QUrl reusableDocumentUrl(const QUrl &requested) const override { return requested; }
+    void saveSession(SessionReply reply) override { reply({}); }
+    void runDataRequest(const Json &request, Reply reply) override
+    {
+        if (request["action"] == "schema") {
+            reply({{"ok",true},{"revision",1},{"fields",QJsonArray{
+                Json{{"id","no"},{"name",QStringLiteral("问题编号")}},
+                Json{{"id","file"},{"name",QStringLiteral("文件")}}}}}, {});
+        } else {
+            REQUIRE(request["action"] == "read");
+            pendingRead = reply;
+        }
+    }
+    void downloadAttachment(const QUrl &, const QString &, const QString &path,
+                            qint64 expected, DownloadReply reply) override
+    {
+        REQUIRE(expected == 6);
+        part = path;
+        pendingDownload = reply;
+        emit attachmentProgress(3,expected);
+    }
+    QString part;
+    DownloadReply pendingDownload;
+    Reply pendingRead;
+};
+
+static void waitUntil(const std::function<bool()> &ready)
+{
+    QElapsedTimer timeout;
+    timeout.start();
+    while (!ready() && !timeout.hasExpired(5000))
+        QCoreApplication::processEvents(QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents, 20);
+    REQUIRE(ready());
+}
+
+static void checkBusyPage(const Json &issue)
+{
+    DiagnosticDownloadWidget page;
+    const auto today = QDateTime::currentDateTimeUtc().toOffsetFromUtc(8*3600).date();
+    auto *date = page.findChild<QDateEdit *>();
+    {
+        // Simulate a workspace left open for several days, still following today.
+        QSignalBlocker block(date);
+        date->setMaximumDate(today.addDays(-3));
+    }
+    auto *document = new SlowDocument;
+    page.createDocumentPeer = [document] { return document; };
+    Json completed;
+    page.dispatch(issue,[&](const Json &result) { completed = result; });
+    waitUntil([&] { return bool(document->pendingRead); });
+    const Json file{{"name","sample.txt"},{"size",6},{"fileUrl","*ss*sample"}};
+    const Json row{{"recordId","test"},{"values",Json{
+        {"no",Json{{"text","123"}}},{"file",Json{{"value",QJsonArray{file}}}}}}};
+    document->pendingRead({{"ok",true},{"records",QJsonArray{row}},{"nextOffset",QJsonValue::Null}}, {});
+    waitUntil([&] { return bool(document->pendingDownload); });
+    page.show();
+    REQUIRE(page.property("sessionBusyDiagnostics").toBool());
+    REQUIRE(page.isEnabled() && page.findChild<QTabWidget *>()->isEnabled());
+    REQUIRE(date->maximumDate() == today && date->date() == today);
+    Json second;
+    page.dispatch(issue,[&](const Json &result) { second = result; });
+    REQUIRE(second["error"].toObject()["code"] == "busy");
+    REQUIRE(second["error"].toObject()["message"].toString().contains("50%"));
+    auto *table = page.findChild<QTableWidget *>();
+    waitUntil([&] { return table->rowCount() == 1; });
+    REQUIRE(date->isEnabled());
+    REQUIRE(page.property("sessionBusyDiagnostics").toBool() && completed.isEmpty());
+    auto *status = page.findChild<QLabel *>("diagnosticsStatus");
+    REQUIRE(status && status->text().contains(QStringLiteral("企微附件 1 / 1")) && status->text().contains("50%"));
+    REQUIRE(!status->text().contains("sample"));
+    date->setDate(today.addDays(-1));
+    waitUntil([&] { return date->isEnabled(); });
+    REQUIRE(table->rowCount() == 1 && table->item(0,1)->text().startsWith(today.addDays(-1).toString(Qt::ISODate)));
+    REQUIRE(status->text().contains("50%"));
+    table->item(0,0)->setCheckState(Qt::Checked);
+    QPushButton *batch = nullptr;
+    for (auto *button : page.findChildren<QPushButton *>())
+        if (button->text() == QStringLiteral("下载选中包")) batch = button;
+    REQUIRE(batch && batch->isEnabled());
+    emit document->attachmentProgress(5,6);
+    REQUIRE(status->text().contains("83%"));
+    QFile part(document->part);
+    REQUIRE(part.open(QIODevice::WriteOnly) && part.write("abcdef") == 6);
+    part.close();
+    document->pendingDownload({{"ok",true}});
+    waitUntil([&] { return !completed.isEmpty(); });
+    REQUIRE(!page.property("sessionBusyDiagnostics").toBool());
+    REQUIRE(batch->isEnabled() && !status->text().contains("83%"));
+    REQUIRE(completed["data"].toObject()["files"].toArray().size() == 1);
+}
+
+static void checkListingFinishesLast(const Json &issue, QTcpSocket *&heldList)
+{
+    DiagnosticDownloadWidget page;
+    auto *document = new SlowDocument;
+    page.createDocumentPeer = [document] { return document; };
+    page.show();
+    waitUntil([&] { return heldList != nullptr; });
+    Json result;
+    page.dispatch(issue,[&](const Json &reply) { result = reply; });
+    waitUntil([&] { return bool(document->pendingRead); });
+    document->pendingRead({{"ok",false},{"code","access_denied"},{"message","denied"}}, {});
+    waitUntil([&] { return !result.isEmpty(); });
+    REQUIRE(result["error"].toObject()["code"] == "access_denied");
+    REQUIRE(page.property("sessionBusyDiagnostics").toBool());
+    REQUIRE(!page.findChild<QDateEdit *>()->isEnabled());
+    heldList->write("HTTP/1.1 404 Missing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    heldList->disconnectFromHost();
+    waitUntil([&] { return !page.property("sessionBusyDiagnostics").toBool(); });
+    REQUIRE(page.findChild<QDateEdit *>()->isEnabled());
+    REQUIRE(page.findChild<QLabel *>("diagnosticsStatus")->text().contains("access_denied"));
+    bool listFailed = false;
+    for (auto *label : page.findChildren<QLabel *>())
+        listFailed |= label->text().contains("daily_unavailable");
+    REQUIRE(listFailed);
+}
 
 int main(int argc, char **argv)
 {
@@ -224,6 +353,8 @@ int main(int argc, char **argv)
         const QString event = "16695532-4226-4f0c-8353-a2e5d548c568";
         int logins = 0, downloads = 0, count = 1;
         bool badZip = false;
+        bool holdList = false;
+        QTcpSocket *heldList = nullptr;
         QObject::connect(&server,&QTcpServer::newConnection,&app,[&] {
             auto *socket = server.nextPendingConnection();
             QObject::connect(socket,&QTcpSocket::readyRead,socket,[&,socket] {
@@ -247,7 +378,16 @@ int main(int argc, char **argv)
                     data["authenticated"] = true;
                     ++logins;
                 } else if (!bytes.contains("LEMON_CONSOLE_SESSION=fresh")) status = 401;
-                else if (target.contains("/feedback/manual?")) {
+                else if (target.contains("/feedback/daily?")) {
+                    if (holdList) {
+                        socket->readAll();
+                        heldList = socket;
+                        return;
+                    }
+                    const auto day = QUrlQuery(QUrl(QString::fromLatin1(target))).queryItemValue("date");
+                    data = {{"date",day},{"items",QJsonArray{Json{{"package_id",QString(64,'c')},
+                        {"uploaded_at",day+"T05:00:00Z"},{"source","online"},{"bytes",54}}}}};
+                } else if (target.contains("/feedback/manual?")) {
                     REQUIRE(bytes.contains("X-Feedback-Mobile: 13800000000"));
                     REQUIRE(!target.contains("13800000000"));
                     REQUIRE(target.contains("at=2026-12-14T06:00:00Z"));
@@ -325,6 +465,9 @@ int main(int argc, char **argv)
         try { findFeedback(values,folder); REQUIRE(false); }
         catch (const Failure &e) { REQUIRE(e.code == "invalid_file"); }
         REQUIRE(QDir(folder).entryList(QDir::Files).isEmpty());
+        checkBusyPage(issue);
+        holdList = true;
+        checkListingFinishesLast(issue,heldList);
         REQUIRE(DiagnosticDownloads::forget());
         qInfo() << "Diagnostic downloads tests passed";
     } catch (const Failure &e) { qWarning() << e.code << e.message; return 1; }

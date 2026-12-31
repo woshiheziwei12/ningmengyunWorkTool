@@ -1,7 +1,7 @@
-#include "Common/SqlServerCredentials.h"
 #include "XinZhongDaRestoreWidget.h"
-#include "Common/RestorePreferences.h"
-#include "Common/SqlTargetSelector.h"
+#include "Common/LogicalRestoreTarget.h"
+#include "Common/RestoreForm.h"
+#include <QProgressBar>
 #include <QComboBox>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -26,7 +26,7 @@ XinZhongDaRestoreWidget::XinZhongDaRestoreWidget(QWidget* parent)
     setAcceptDrops(true);
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(24, 20, 24, 20);
-    layout->setSpacing(10);
+    layout->setSpacing(12);
     auto* title = new QLabel(QString::fromUtf8(u8"恢复新中大备份包"), this);
     title->setObjectName("labelPageTitle");
     layout->addWidget(title);
@@ -40,6 +40,10 @@ XinZhongDaRestoreWidget::XinZhongDaRestoreWidget(QWidget* parent)
     m_source = new QLineEdit(this);
     m_source->setObjectName("xzdSource");
     m_source->setAcceptDrops(false);
+    m_source->setPlaceholderText(QStringLiteral("选择或拖入备份目录或 ZWDATA.VAL"));
+    m_directory = new RestoreForm::BackupDirectory(this, "xzd", m_source, true);
+    layout->addWidget(m_directory);
+    source->addWidget(new QLabel(QStringLiteral("备份包"), this));
     m_browse = new QPushButton(QString::fromUtf8(u8"选择目录"), this);
     m_browse->setObjectName("xzdBrowseDirectory");
     m_file = new QPushButton(QString::fromUtf8(u8"选择 VAL"), this);
@@ -57,6 +61,10 @@ XinZhongDaRestoreWidget::XinZhongDaRestoreWidget(QWidget* parent)
     m_summary->setTextFormat(Qt::PlainText);
     m_summary->setWordWrap(true);
     layout->addWidget(m_summary);
+    m_target = new LogicalRestoreTarget(this, "xzd", false);
+    m_target->started = [this]() { setBusy(true); };
+    m_target->finished = [this](bool ok) { setBusy(false); emit operationFinished(ok); };
+    layout->addWidget(m_target);
     auto* hint = new QLabel(QString::fromUtf8(u8"同一年度的月度备份通常是累计快照，每年只恢复一个。默认按凭证日期、明细"
                                               u8"数量推荐；请核对所选备份，不会把月度快照叠加。"),
         this);
@@ -72,7 +80,9 @@ XinZhongDaRestoreWidget::XinZhongDaRestoreWidget(QWidget* parent)
     m_table->horizontalHeader()->setMinimumSectionSize(72);
     m_table->verticalHeader()->hide();
     m_table->verticalHeader()->setDefaultSectionSize(46);
-    m_table->setMinimumHeight(160);
+    m_table->setMinimumHeight(190);
+    m_table->setAcceptDrops(false);
+    m_table->viewport()->setAcceptDrops(false);
     layout->addWidget(m_table);
     auto* form = new QFormLayout;
     form->setRowWrapPolicy(QFormLayout::WrapLongRows);
@@ -81,15 +91,8 @@ XinZhongDaRestoreWidget::XinZhongDaRestoreWidget(QWidget* parent)
     m_code->setObjectName("xzdTargetCode");
     m_code->setMaxLength(12);
     m_code->setPlaceholderText(QString::fromUtf8(u8"1—12 位字母或数字，重名时请修改"));
-    m_target = new QComboBox(this);
-    m_target->setObjectName("xzdTargetServer");
-    SqlTargetSelector::populate(m_target);
-    m_driver = new QComboBox(this);
-    m_driver->setObjectName("xzdDriver");
-    m_driver->addItems(T3BackupRestorer::availableDrivers());
+    m_code->setAcceptDrops(false);
     form->addRow(QString::fromUtf8(u8"目标账套号"), m_code);
-    form->addRow(QString::fromUtf8(u8"恢复实例"), SqlTargetSelector::control(m_target));
-    form->addRow(QString::fromUtf8(u8"ODBC 驱动"), m_driver);
     layout->addLayout(form);
     auto* note = new QLabel(
         QString::fromUtf8(u8"账套名称优先取备份内名称，为空时使用所选目录名。按年度创建 USER 业务库并登记 "
@@ -97,17 +100,19 @@ XinZhongDaRestoreWidget::XinZhongDaRestoreWidget(QWidget* parent)
         this);
     note->setWordWrap(true);
     layout->addWidget(note);
+    m_progress = new QProgressBar(this);
+    layout->addWidget(m_progress);
     m_log = new QPlainTextEdit(this);
     m_log->setObjectName("xzdRestoreLog");
-    m_log->setReadOnly(true);
-    m_log->setMinimumHeight(110);
+    RestoreForm::configureLog(m_log);
     layout->addWidget(m_log);
     auto* actions = new QHBoxLayout;
     m_back = new QPushButton(QString::fromUtf8(u8"返回"), this);
     m_back->setObjectName("xzdBack");
     m_stop = new QPushButton(QString::fromUtf8(u8"取消"), this);
     m_stop->setObjectName("xzdCancel");
-    m_restore = new QPushButton(QString::fromUtf8(u8"2. 恢复所选年度"), this);
+    m_restore = new QPushButton(QString::fromUtf8(u8"3. 恢复所选年度"), this);
+    for (auto* button : {m_browse, m_file, m_back, m_stop}) button->setProperty("grayButton", true);
     m_restore->setObjectName("xzdRestore");
     m_restore->setProperty("flatGreen", true);
     actions->addWidget(m_back);
@@ -119,22 +124,23 @@ XinZhongDaRestoreWidget::XinZhongDaRestoreWidget(QWidget* parent)
         const auto path = QFileDialog::getExistingDirectory(
             this, QString::fromUtf8(u8"选择新中大账套备份目录"), RestorePreferences::backupDirectory());
         if (!path.isEmpty()) {
-            m_source->setText(path);
-            RestorePreferences::setBackupDirectory(path);
+            m_source->setText(QDir::toNativeSeparators(path));
+            m_directory->save(path);
         }
     });
     connect(m_file, &QPushButton::clicked, this, [this]() {
         const auto path = QFileDialog::getOpenFileName(this, QString::fromUtf8(u8"选择账套标识文件"),
             RestorePreferences::backupDirectory(), "ZWDATA.VAL (ZWDATA.VAL zwdata.val)");
         if (!path.isEmpty()) {
-            m_source->setText(path);
-            RestorePreferences::setBackupDirectory(QFileInfo(path).absolutePath());
+            m_source->setText(QDir::toNativeSeparators(path));
+            m_directory->save(QFileInfo(path).absolutePath());
         }
     });
     connect(m_source, &QLineEdit::textChanged, this, &XinZhongDaRestoreWidget::invalidate);
     connect(m_read, &QPushButton::clicked, this, &XinZhongDaRestoreWidget::readBackup);
     connect(m_restore, &QPushButton::clicked, this, &XinZhongDaRestoreWidget::restoreBackup);
     connect(m_stop, &QPushButton::clicked, this, [this]() {
+        m_target->cancel();
         if (m_cancel)
             m_cancel->store(true);
         m_stop->setEnabled(false);
@@ -155,16 +161,19 @@ void XinZhongDaRestoreWidget::setBusy(bool busy)
     setProperty("sessionBusyXzdRestore", busy);
     setAcceptDrops(!busy);
     for (QWidget* w :
-        QList<QWidget*> { m_source, m_code, m_target, m_driver, m_read, m_browse, m_file, m_back, m_table })
+        QList<QWidget*> { m_source, m_code, m_target, m_directory, m_read, m_browse, m_file, m_back, m_table })
         w->setEnabled(!busy);
     m_stop->setEnabled(busy);
-    m_restore->setEnabled(!busy && !m_catalog.isEmpty());
+    m_restore->setEnabled(!busy && !m_catalog.isEmpty() && m_target->ready());
+    m_progress->setRange(0, busy ? 0 : 1);
+    m_progress->setValue(m_restore->isEnabled() ? 1 : 0);
 }
 void XinZhongDaRestoreWidget::invalidate()
 {
     if (m_worker)
         return;
     m_catalog.clear();
+    m_target->reset();
     m_table->setRowCount(0);
     m_code->clear();
     m_summary->setText(QString::fromUtf8(u8"读取后显示账套名称、年度和备份快照。"));
@@ -234,8 +243,13 @@ void XinZhongDaRestoreWidget::readBackup()
                 combo->setItemData(combo->count() - 1, detail, Qt::ToolTipRole);
             }
         }
+        if (!m_catalog.isEmpty() && error->isEmpty() && !m_cancel->load()) {
+            m_target->match();
+            return;
+        }
+        m_catalog.clear();
         setBusy(false);
-        emit operationFinished(error->isEmpty());
+        emit operationFinished(false);
     });
     connect(m_worker, &QThread::finished, m_worker, &QObject::deleteLater);
     m_worker->start();
@@ -252,17 +266,11 @@ void XinZhongDaRestoreWidget::restoreBackup()
             if (index >= 0 && index < m_catalog.size())
                 selected.append(m_catalog[index]);
         }
-    if (selected.isEmpty() || !SqlTargetSelector::hasTarget(m_target)) {
+    if (selected.isEmpty() || !m_target->ready()) {
         m_log->appendPlainText(QString::fromUtf8(u8"请选择年度和恢复实例。"));
         return;
     }
-    T3SqlConnection options;
-    options.server = m_target->currentData().toString();
-    options.driver = m_driver->currentText();
-    options.windowsAuthentication = !SqlTargetSelector::isRemote(m_target);
-    if (!options.windowsAuthentication) {
-        SqlServerCredentials::apply211(options);
-    }
+    const auto options = m_target->connection();
     const QString code = m_code->text().trimmed();
     if (XinZhongDaBackupRestorer::targetDatabase(code, selected.first().year).isEmpty()) {
         m_log->appendPlainText(QString::fromUtf8(u8"目标账套号须为 1—12 位字母或数字。"));
@@ -282,9 +290,9 @@ void XinZhongDaRestoreWidget::restoreBackup()
         m_worker = nullptr;
         if (!result->success)
             m_log->appendPlainText(result->error);
+        if (result->success) m_catalog.clear();
         setBusy(false);
-        if (result->success)
-            m_restore->setEnabled(false);
+        m_progress->setValue(result->success ? 1 : 0);
         emit operationFinished(result->success);
     });
     connect(m_worker, &QThread::finished, m_worker, &QObject::deleteLater);
@@ -321,6 +329,6 @@ void XinZhongDaRestoreWidget::dropEvent(QDropEvent* e)
         }
     }
     m_source->setText(path);
-    RestorePreferences::setBackupDirectory(QFileInfo(path).isDir() ? path : QFileInfo(path).absolutePath());
+    m_directory->save(QFileInfo(path).isDir() ? path : QFileInfo(path).absolutePath());
     e->acceptProposedAction();
 }

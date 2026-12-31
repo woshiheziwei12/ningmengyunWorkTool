@@ -126,20 +126,15 @@ static QString t3DiskLiteral(const QString& path)
 static bool t3ServerInfo(QSqlDatabase& db, const T3SqlConnection& options, T3ServerInfo* server, QString* error)
 {
     const bool local = LocalSqlInstances::isLocalEndpoint(options.server);
-    const QString version = local ? LocalSqlInstances::cachedVersion(options.server) : QString();
-    const int databaseVersion = local ? LocalSqlInstances::cachedDatabaseVersion(options.server) : 0;
-    // Keep paths live, but reuse successfully persisted engine/internal versions.
-    const QString versionSql = version.isEmpty() ? QStringLiteral("CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))")
-        : T3BackupRestorer::quoteLiteral(version);
-    const QString databaseVersionSql = databaseVersion > 0 ? QString::number(databaseVersion)
-        : QStringLiteral("CONVERT(int,DATABASEPROPERTYEX(N'master',N'Version'))");
+    // The cached version is only a routing hint. Read both live versions in
+    // the same round trip as the paths, including after an instance upgrade.
     QSqlQuery query(db);
     if (!query.exec(QStringLiteral("SELECT CONVERT(nvarchar(128),@@SERVERNAME),"
-        "%1,"
+        "CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion')),"
         "CONVERT(nvarchar(4000),SERVERPROPERTY('InstanceDefaultBackupPath')),"
         "CONVERT(nvarchar(4000),SERVERPROPERTY('InstanceDefaultDataPath')),"
         "CONVERT(nvarchar(4000),SERVERPROPERTY('InstanceDefaultLogPath')),"
-        "%2").arg(versionSql, databaseVersionSql)) || !query.next())
+        "CONVERT(int,DATABASEPROPERTYEX(N'master',N'Version'))")) || !query.next())
     { *error = query.lastError().text(); return false; }
     server->name=query.value(0).toString();server->version=query.value(1).toString();
     server->backupDirectory=query.value(2).toString();server->dataDirectory=query.value(3).toString();
@@ -308,7 +303,7 @@ T3BackupAnalysis T3BackupRestorer::analyze(const T3SqlConnection& options,const 
     if(!t3ServerInfo(session.db,options,&result.server,&result.error))return result;
     QString staging=SqlServer211::stagingDirectory(options.server, stagingDirectory);
     if(isLocalServer(options.server))
-    { if(staging.isEmpty())staging=result.server.backupDirectory; }
+    { if(staging.isEmpty())staging=SqlServer211::localStagingRoot(); }
     else if(!QDir::fromNativeSeparators(staging).startsWith(QStringLiteral("//")))
     {result.error=QString::fromUtf8(u8"远程恢复请填写 UNC 备份暂存目录（例如 \\\\服务器\\共享目录），该目录需允许当前 Windows 用户写入、SQL Server 服务账号读取。");return result;}
     if(!t3ConnectConfiguredShare(options,staging,&result.error))return result;

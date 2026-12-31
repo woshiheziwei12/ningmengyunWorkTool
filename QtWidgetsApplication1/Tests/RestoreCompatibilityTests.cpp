@@ -127,6 +127,23 @@ void runRestoreCompatibilityTests()
     auto probe=[&](const T3SqlConnection& options,T3ServerInfo* info,QString*) {
         probes.append(options.server); *info=servers.value(options.server); return true;
     };
+    {
+        auto logicalProbe = [&](const T3SqlConnection& options, T3ServerInfo* info, QString* error) {
+            if (options.server == ".") { *error = "offline"; return false; }
+            return probe(options, info, error);
+        };
+        checkRestore(SqlRestoreRouting::matchLogical(candidates, {}, logicalProbe).endpoint == named,
+            "logical rebuild skips offline default and uses another local before 211");
+        servers[named] = serverInfo("9.0.3042", 611);
+        checkRestore(SqlRestoreRouting::matchLogical(candidates, {}, logicalProbe).endpoint == remote,
+            "logical rebuild skips pre-2008 server");
+        checkRestore(SqlRestoreRouting::matchLogical(candidates.mid(0,2), {}, logicalProbe).endpoint.isEmpty(),
+            "local-only logical rebuild cannot silently select remote");
+        checkRestore(SqlRestoreRouting::matchLogical(candidates, [] { return true; }, probe).endpoint.isEmpty(),
+            "cancelled logical matching never picks a target");
+        servers[named] = legacy;
+        probes.clear();
+    }
     auto reader=[&](const T3SqlConnection& options,const QString&,const QString& staging,
         const T3BackupRestorer::Cancel&,const T3BackupRestorer::Progress&,bool useAgent) {
         if (useAgent) agentReads.append(options.server);
@@ -146,6 +163,9 @@ void runRestoreCompatibilityTests()
     };
     auto result=run();
     checkRestore(result.success && result.targetServer==named && !probes.contains(remote), "old backup selects compatible local without contacting 211");
+    const auto stale = SqlRestoreRouting::read<T3BackupAnalysis>(candidates, "fixture", paths, false,
+        reader, {}, {}, probe, {{".",legacy},{named,legacy}});
+    checkRestore(stale.success && stale.targetServer == named, "live header reader version takes priority over stale cache");
     checkRestore(result.compatibilityMessage.contains("SQL Server 2000") && result.compatibilityMessage.contains(named), "show source, supported version and exact selected endpoint");
     servers["."]=legacy; result=run();
     checkRestore(result.success && result.targetServer=="." && probes.size()==1, "keep compatible current target");
@@ -244,6 +264,8 @@ void runRestoreCompatibilityTests()
     checkRestore(!switched.success && switched.stagingFile==prepared.stagingFile,"cancelling target validation retains prepared backup");
     next.server=remote;
     checkRestore(SqlServer211::stagingDirectory(remote, "D:/Backup") == SqlServer211::sharedRoot()
+        && SqlServer211::stagingDirectory(named, {}) == "D:/Backup"
+        && SqlServer211::stagingDirectory(".", "//custom/share") == "//custom/share"
         && SqlServer211::stagingDirectory(remote, {}) == SqlServer211::sharedRoot()
         && SqlServer211::stagingDirectory(remote, "//custom/share") == "//custom/share"
         && SqlServer211::stagingDirectory(named, "D:/Backup") == "D:/Backup", "211 uses its share for local preferences and respects explicit UNC");

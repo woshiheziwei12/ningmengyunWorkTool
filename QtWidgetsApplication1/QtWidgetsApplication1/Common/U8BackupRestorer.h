@@ -16,6 +16,8 @@ class U8BackupRestorer
 public:
     using Cancel = T3BackupRestorer::Cancel;
     using Progress = T3BackupRestorer::Progress;
+    // Desktop only. Return true only after the conflicting instance has been cleared and verified.
+    using SchemaConflict = std::function<bool(const QString& server, QString* error)>;
     static QStringList availableDrivers() { return T3BackupRestorer::availableDrivers(); }
     static bool testConnection(const T3SqlConnection& options, T3ServerInfo* server, QString* error)
     { return T3BackupRestorer::testConnection(options, server, error); }
@@ -33,5 +35,5 @@ public:
     static T3RestoreResult restore(const T3SqlConnection& options, const T3BackupAnalysis& analysis,
         const QVector<T3RestoreSelection>& selections, const QString& dataDirectory,
         const QString& logDirectory, const Cancel& cancel = {}, const Progress& progress = {},
-        const QString& controlDatabase = QStringLiteral("UFSystem"));
+        const QString& controlDatabase = QStringLiteral("UFSystem"), const SchemaConflict& onConflict = {});
 };

@@ -2,6 +2,7 @@
 #include "LocalSqlInstances.h"
 #include "LocalToolEndpoint.h"
 #include "RestorePreferences.h"
+#include "SqlRestoreRouting.h"
 #include "logger.h"
 #include <QDir>
 #include <QJsonArray>
@@ -31,8 +32,10 @@ QJsonArray describeCatalog(const BakBackupBatch &catalog)
             {"input", QDir::toNativeSeparators(entry.sourcePath)}, {"database", set.databaseName}, {"backupDate", set.backupDate},
             {"backupType", entry.backupType}, {"backupTypeDescription", entry.backupTypeDescription},
             {"sourceVersion", BakBackupRestorer::sourceVersionText(entry)}, {"databaseVersion", set.databaseVersion},
-            {"compatibilityLevel", entry.compatibilityLevel}, {"restorable", BakBackupRestorer::isRestorable(entry)},
-            {"error", entry.analysis.error}});
+            {"compatibilityLevel", entry.compatibilityLevel}, {"restorable", !entry.compatibleInstances.isEmpty()},
+            {"recommendedInstance", entry.compatibleInstances.value(0)},
+            {"compatibleInstances", QJsonArray::fromStringList(entry.compatibleInstances)},
+            {"error", entry.compatibleInstances.isEmpty() ? entry.analysis.error : QString()}});
     }
     return rows;
 }
@@ -115,15 +118,15 @@ void BakLocalCommands::dispatch(const QJsonObject &request, LocalToolServer::Rep
 void BakLocalCommands::inspect(const QJsonObject &request, LocalToolServer::Reply reply)
 {
     const QString input = request.value("input").toString();
+    const QString requestedPlatform = request.value("platform").toString("bak");
+    const QString platform = requestedPlatform == "t6" ? QStringLiteral("t3")
+        : requestedPlatform == "a6" ? QStringLiteral("aisino-a6") : requestedPlatform;
     const QString staging = request.contains("stagingDirectory")
-        ? request.value("stagingDirectory").toString() : request.value("platform") == "qiyou3e"
-            ? QString() : RestorePreferences::stagingDirectory();
+        ? request.value("stagingDirectory").toString() : RestorePreferences::stagingDirectory();
     if (!QDir::isAbsolutePath(input) || (request.contains("stagingDirectory") && !QDir::isAbsolutePath(staging))) {
         reply(LocalToolServer::error("invalid_request", QStringLiteral("备份和暂存目录应使用绝对路径。")));
         return;
     }
-    const QString requestedPlatform = request.value("platform").toString("bak");
-    const QString platform = requestedPlatform == "t6" ? QStringLiteral("t3") : requestedPlatform;
     const bool generic = platform == "bak";
     const QString requestedInstance = request.value("instance").toString();
     if ((!generic && !PlatformBackupRestore::supports(platform))
@@ -149,38 +152,54 @@ void BakLocalCommands::inspect(const QJsonObject &request, LocalToolServer::Repl
                 batch->error = QStringLiteral("未安装可用的 32 位 SQL Server ODBC 驱动。");
                 return;
             }
-            if (!generic) {
-                QString target = requestedInstance;
-                if (target.isEmpty() && instances->contains(".")) target = ".";
-                if (target.isEmpty() && instances->size() == 1) target = instances->first();
-                if (target.isEmpty() || !instances->contains(target, Qt::CaseInsensitive)) return;
-                T3SqlConnection connection;
-                connection.server = target;
-                connection.driver = drivers.first();
-                *platformCatalog = PlatformBackupRestore::inspect(platform, input, staging, connection);
-                return;
-            }
             QVector<T3SqlConnection> candidates;
             for (const auto &instance : *instances) {
+                if (!requestedInstance.isEmpty() && requestedInstance.compare(instance, Qt::CaseInsensitive) != 0) continue;
                 T3SqlConnection connection;
-                connection.server = instance;
+                connection.server = requestedInstance.isEmpty() ? instance : requestedInstance;
                 connection.driver = drivers.first();
                 candidates.append(connection);
             }
-            *batch = BakBackupRestorer::read(candidates, input, staging, {}, &AppLogger::operation);
+            if (generic) {
+                *batch = BakBackupRestorer::read(candidates, input, staging, {}, &AppLogger::operation);
+                return;
+            }
+            if (candidates.isEmpty()) return;
+            if (platform == "jinsui" || platform == "xinzhongda") {
+                const auto match = SqlRestoreRouting::matchLogical(candidates);
+                if (!match.error.isEmpty()) { batch->error = match.error; return; }
+                auto connection = candidates.first();
+                connection.server = match.endpoint;
+                *platformCatalog = PlatformBackupRestore::inspect(platform, input, staging, connection);
+                return;
+            }
+            // Retry an unreadable header or incompatible engine only during
+            // inspection. A submitted restore always stays on its bound target.
+            for (const auto& connection : candidates) {
+                auto inspected = PlatformBackupRestore::inspect(platform, input, staging, connection);
+                const bool usable = inspected.error.isEmpty() && std::any_of(inspected.entries.constBegin(),
+                    inspected.entries.constEnd(), [](const QJsonValue& row) { return row.toObject().value("restorable").toBool(); });
+                const bool done = usable || !inspected.retryAnotherInstance;
+                if (done || platformCatalog->instance.isEmpty()
+                    || (platformCatalog->entries.isEmpty() && !inspected.entries.isEmpty()))
+                    *platformCatalog = std::move(inspected);
+                if (done) break;
+            }
         } catch (...) {
             batch->error = QStringLiteral("读取 BAK 时发生异常，请检查备份文件和本机 SQL Server。");
         }
     });
     connect(worker, &QThread::finished, this, [this, batch, platformCatalog, instances, staging, platform, generic, reply]() {
         setBusy(false);
-        QJsonObject details{{"platform", platform}, {"defaultInstance", instances->contains(".") ? QString(".") :
-                (instances->size() == 1 ? instances->first() : QString())},
+        QString defaultInstance = generic ? instances->value(0) : platformCatalog->instance;
+        if (generic && batch->entries.size() == 1 && !batch->entries.first().compatibleInstances.isEmpty())
+            defaultInstance = batch->entries.first().compatibleInstances.first();
+        QJsonObject details{{"platform", platform}, {"defaultInstance", defaultInstance},
             {"readerInstance", generic ? batch->readerServer : platformCatalog->instance},
             {"localInstances", describeInstances(*instances)},
             {"entries", generic ? describeCatalog(*batch) : platformCatalog->entries}};
         if (!generic && batch->error.isEmpty() && platformCatalog->instance.isEmpty()) {
-            reply(LocalToolServer::error("invalid_sql_instance", QStringLiteral("未找到指定的本机实例，或存在多个可选实例且没有默认实例。"), details));
+            reply(LocalToolServer::error("invalid_sql_instance", QStringLiteral("未找到可用的本机实例，请检查安装或指定的实例名称。"), details));
             return;
         }
         const QString error = batch->error.isEmpty() ? platformCatalog->error : batch->error;

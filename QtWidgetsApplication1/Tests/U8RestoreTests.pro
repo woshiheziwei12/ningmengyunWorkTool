@@ -7,6 +7,7 @@ INCLUDEPATH += ../QtWidgetsApplication1
 SOURCES += U8RestoreTests.cpp \
     ../QtWidgetsApplication1/U8RestoreWidget.cpp \
     ../QtWidgetsApplication1/Common/U8BackupRestorer.cpp \
+    ../QtWidgetsApplication1/Common/DatabaseCleaner.cpp \
     ../QtWidgetsApplication1/Common/T3BackupRestorer.cpp \
     ../QtWidgetsApplication1/Common/RemoteFileTransfer.cpp \
     ../QtWidgetsApplication1/Common/repairpathconfigwidget.cpp

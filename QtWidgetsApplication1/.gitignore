@@ -35,6 +35,8 @@ ipch/
 !/QtWidgetsApplication1/ThirdParty/MdbTools/COPYING.LIB
 *.dll
 *.exe
+!/QtWidgetsApplication1/ThirdParty/RunHeng/runtime/*.dll
+!/QtWidgetsApplication1/ThirdParty/RunHeng/runtime/dbeng9.exe
 *.manifest
 *.log
 *.tmp

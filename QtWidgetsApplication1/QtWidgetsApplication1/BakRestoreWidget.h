@@ -14,12 +14,13 @@ class QProgressBar;
 class QPushButton;
 class QTableWidget;
 class QThread;
+namespace RestoreForm { class BackupDirectory; }
 
 class BakRestoreWidget : public QWidget
 {
     Q_OBJECT
 public:
-    enum class Mode { Bak, Suda3000, Suda5000, Qiyou3E };
+    enum class Mode { Bak, Suda3000, Suda5000, Qiyou3E, AisinoA6 };
     explicit BakRestoreWidget(QWidget* parent = nullptr, Mode mode = Mode::Bak);
     ~BakRestoreWidget() override;
 signals:
@@ -48,9 +49,12 @@ private:
     void testConnection();
     void readBackups();
     void restoreSelected();
+    void finishRestore(const QVector<BakRestoreSelection>& selected, const T3RestoreResult& result);
     QComboBox* m_target;
     QComboBox* m_driver;
     QCheckBox* m_trust;
+    QCheckBox* m_remoteAgent = nullptr;
+    RestoreForm::BackupDirectory* m_backupDirectory;
     QLabel* m_auth;
     QLabel* m_summary;
     QLabel* m_selectionSummary;

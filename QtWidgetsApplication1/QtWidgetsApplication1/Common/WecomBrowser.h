@@ -31,13 +31,16 @@ public:
     virtual void get(const QUrl &url, Reply reply);
     // On the dedicated diagnostics peer only. WebView2 owns the redirect and cookie policy.
     using DownloadReply = std::function<void(const QJsonObject &)>;
-    void downloadAttachment(const QUrl &url, const QString &name, const QString &temporaryPath,
-                            qint64 expected, DownloadReply reply);
+    virtual void downloadAttachment(const QUrl &url, const QString &name, const QString &temporaryPath,
+                                    qint64 expected, DownloadReply reply);
+    void downloadAttachmentRange(const QUrl &url, const QString &name, const QString &temporaryPath,
+                                 qint64 expected, qint64 first, qint64 end, int timeoutMs, DownloadReply reply);
     virtual void cancelRequests();
     virtual void stop();
     virtual bool hasSavedSession() const;
     virtual void saveSession(SessionReply reply);
 signals:
+    void attachmentProgress(qint64 received, qint64 total);
     void documentDomLoaded();
     void bootstrapReceived(const QUrl &requestUrl, const QJsonObject &response);
     void browserError(const QString &message);

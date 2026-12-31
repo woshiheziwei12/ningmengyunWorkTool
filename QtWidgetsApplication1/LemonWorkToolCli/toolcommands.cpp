@@ -11,6 +11,7 @@
 #include "Common/LocalSqlInstances.h"
 #include "Common/access2003converter.h"
 #include "Common/LixinBackupConverter.h"
+#include "Common/RunHengBackupConverter.h"
 
 #include <QDir>
 #include <QDialog>
@@ -26,6 +27,7 @@
 #include <QThread>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <algorithm>
 
 namespace {
 constexpr int ConnectTimeoutMs = 2000;
@@ -183,6 +185,14 @@ CliResult runDiagnostics(const CliArguments &args)
     if (input.error() != QFileDevice::NoError || !input.atEnd() || request.isEmpty() || request.contains("protocolVersion"))
         return localFailure(command,"invalid_request",QStringLiteral("需要单个 JSON 对象。"));
     request["protocolVersion"] = LocalToolEndpoint::ProtocolVersion;
+    if (request["action"]=="issue" && (request.contains("listAttachments") || request.contains("attachmentId"))) {
+        const bool list = request.contains("listAttachments");
+        if ((request.contains("attachmentsOnly") && !request.value("attachmentsOnly").toBool())
+            || (list && (!request.value("listAttachments").toBool() || request.contains("attachmentId")))
+            || (!list && !QRegularExpression("\\A[0-9a-f]{64}\\z").match(request.value("attachmentId").toString()).hasMatch()))
+            return localFailure(command,"invalid_request",QStringLiteral("列出附件请传 listAttachments:true，单独下载请传列表中的 attachmentId，两者互斥且仅下载附件。"));
+        request["attachmentsOnly"] = true;
+    }
     // An older desktop must reject this request before reading a document.
     if ((request["action"]=="issue" || request["action"]=="manual") && request.contains("number")) {
         if (request.contains("personalOnly") && !request.value("personalOnly").toBool())
@@ -646,11 +656,6 @@ CliResult runBakCommand(const CliArguments &args, const QString &action)
         const auto data = inspected.data;
         catalog = data.value("catalogId").toString();
         if (instance.isEmpty()) instance = data.value(platform == "bak" ? "defaultInstance" : "readerInstance").toString();
-        bool known = false;
-        for (const auto &entry : data.value("localInstances").toArray())
-            if (entry.toObject().value("instance").toString().compare(instance,Qt::CaseInsensitive) == 0) known = true;
-        if (!LocalSqlInstances::isLocalEndpoint(instance) || !known)
-            return localFailure(command,"invalid_sql_instance",QStringLiteral("没有唯一的本机目标，请按清单指定 --instance。"),data);
         const auto entries = data.value("entries").toArray();
         const bool group = !args.has("set") && data.value("canRestoreAllYears").toBool();
         QJsonArray candidates;
@@ -663,6 +668,20 @@ CliResult runBakCommand(const CliArguments &args, const QString &action)
         if ((group && args.has("database")) || (!group && candidates.size() != 1))
             return localFailure(command,"backup_selection_required",QStringLiteral("存在多个候选库，请根据清单指定 --set，未执行恢复。"),data);
         const auto row = candidates.first().toObject();
+        if (platform == "bak" && !args.has("instance"))
+            instance = row.value("recommendedInstance").toString(instance);
+        bool known = false;
+        for (const auto &entry : data.value("localInstances").toArray())
+            if (entry.toObject().value("instance").toString().compare(instance,Qt::CaseInsensitive) == 0) known = true;
+        if (!LocalSqlInstances::isLocalEndpoint(instance) || !known)
+            return localFailure(command,"invalid_sql_instance",QStringLiteral("没有可用的本机目标，请核对清单或指定 --instance。"),data);
+        if (platform == "bak" && row.contains("compatibleInstances")) {
+            const auto compatible = row.value("compatibleInstances").toArray();
+            if (std::none_of(compatible.constBegin(), compatible.constEnd(), [&](const QJsonValue& endpoint) {
+                    return endpoint.toString().compare(instance, Qt::CaseInsensitive) == 0;
+                }))
+                return localFailure(command, "invalid_sql_instance", QStringLiteral("所选实例不可用或与当前备份版本不兼容，请检查清单中的兼容实例。"), data);
+        }
         set = row.value("set").toInt();
         if (database.isEmpty()) database = row.value(platform == "bak" ? "database" : "recommendedDatabase").toString();
         if (database.trimmed().isEmpty())
@@ -715,6 +734,22 @@ CliResult runBakCommand(const CliArguments &args, const QString &action)
             reason.isEmpty() ? QStringLiteral("BAK 恢复失败，请核对目标库状态。") : reason, result.data);
     }
     return result;
+}
+
+CliResult convertRunHengBackup(const CliArguments &args)
+{
+    const QString command = "bak.runheng";
+    auto error = validateOptions(args, {}, {"input", "output-dir"});
+    if (error.isEmpty() && (args.values("input").size() != 1 || args.value("input").trimmed().isEmpty()
+                            || args.value("output-dir").trimmed().isEmpty()))
+        error = QStringLiteral("请指定一个 --input ACD 文件和 --output-dir 输出目录。");
+    if (!error.isEmpty()) return CliResult::failure(command, "ARGUMENT_ERROR", error, ExitArgumentError);
+    const auto r = RunHengBackup::convert(args.value("input"), args.value("output-dir"));
+    if (!r.error.isEmpty()) return CliResult::failure(command, "CONVERSION_FAILED", r.error, ExitDataError);
+    return CliResult::success(command, {{"directory", r.directory}, {"database", r.database},
+        {"accountId", r.accountId}, {"accountName", r.accountName}, {"startDate", r.startDate},
+        {"tables", 12}, {"subjects", r.subjects}, {"balances", r.balances}, {"vouchers", r.vouchers},
+        {"entries", r.entries}, {"statusTwo", r.statusTwo}, {"statusZero", r.statusZero}});
 }
 
 // Keeps input-discovery failures and converter outcomes in the same item format.
@@ -867,7 +902,7 @@ QJsonArray toolCommandHelp()
             {"examples",QJsonArray{".\\LemonWorkToolCli.exe balances status --import-id $id --wait"}}},
         QJsonObject{{"name","diagnostics data"},{"usage","diagnostics data --input REQUEST.json|-"},
             {"summary",QStringLiteral("按编号读取工单，使用工作台个人会话和 WebView2 下载企微附件，支持文档中转和 Excel HTML 格式的 .xls，失败项见 attachmentErrors。按日查询、批量下载排查包和检查配置使用独立的遥测服务。")},
-            {"options",QJsonObject{{"--input",QStringLiteral("UTF-8 JSON。list 按 date（默认北京时间今天）和 mobile 片段查询，batch 按 date 和 packageIds 下载。issue 按 number 取工单，可传 attachmentsOnly。manual 用 fileName 精确下载或用 number 查手动包。download 按任务查自动包。status 检查配置。")}}},
+            {"options",QJsonObject{{"--input",QStringLiteral("UTF-8 JSON。list 按 date（默认北京时间今天）和 mobile 片段查询，batch 按 date 和 packageIds 下载。issue 按 number 取工单，可传 attachmentsOnly。传 listAttachments:true 只列附件，传 attachmentId 只下载选中项，两者互斥，自动启用 attachmentsOnly。大文件支持断点续传。manual 用 fileName 精确下载或用 number 查手动包。download 按任务查自动包。可同时处理 4 个任务，status 可随时查看配置状态和各任务进度。")}}},
             {"examples",QJsonArray{".\\LemonWorkToolCli.exe diagnostics data --input request.json"}}},
         QJsonObject{{"name","wecom editor open"},{"usage","wecom editor open (--url URL | --url-stdin)"},
             {"summary",QStringLiteral("在已运行的工作台打开当前账号的官方文档编辑器。直接传任意文档分享链接。")},
@@ -942,7 +977,7 @@ QJsonArray toolCommandHelp()
             {"summary",QStringLiteral("用工作台读取备份、选择本机实例和新库名、提交恢复并等待核验。不会覆盖同名数据库。")},
             {"options",QJsonObject{{"--input",QStringLiteral("备份文件或对应平台支持的目录。T3/T6 可选 UFDATA.BA_、原生备份、清单或所在目录。")},
                 {"--platform",QStringLiteral("与 bak inspect 相同。通用 BAK 默认 bak，用友 T3/T6 选 t3，用友 U8 选 u8。")},
-                {"--instance",QStringLiteral("仅限本机。优先默认实例 .，没有默认实例时选唯一的命名实例。")},
+                {"--instance",QStringLiteral("仅限本机。自动匹配兼容实例，优先默认实例。指定后只使用该实例。")},
                 {"--set",QStringLiteral("指定清单行号。默认选择唯一可恢复项，T3/T6 同一账套跨年度包默认整包恢复。")},
                 {"--database",QStringLiteral("指定新库名。默认用平台推荐名，通用 BAK 使用源库名。多年度包改名单独指定 --set。")},
                 {"--preview",QStringLiteral("只读取清单和目标建议，不提交恢复。")},
@@ -950,6 +985,7 @@ QJsonArray toolCommandHelp()
                 {"--timeout-ms",QStringLiteral("读取、提交和等待的总预算，默认 600000 毫秒。")}}},
             {"examples",QJsonArray{".\\LemonWorkToolCli.exe bak recover --platform t3 --input 'D:\\Backup\\UFDATA.BA_'",
                 ".\\LemonWorkToolCli.exe bak recover --platform u8 --input 'D:\\Backup\\U8' --preview",
+                ".\\LemonWorkToolCli.exe bak recover --platform aisino-a6 --input 'D:\\Backup\\A6.dat'",
                 ".\\LemonWorkToolCli.exe bak recover --input 'D:\\Backup\\test.bak' --database Test_Restored"}}},
         QJsonObject{{"name","db clear"},{"usage","db clear [--confirm TOKEN] [--timeout-ms MS]"},
             {"summary",QStringLiteral("默认仅预览所有本机 SQL Server 实例的非系统数据库和快照。确认后永久删除清单内数据库，断开连接并回滚未提交事务。不含远程 211。")},
@@ -964,8 +1000,8 @@ QJsonArray toolCommandHelp()
         QJsonObject{{"name", "bak inspect"}, {"usage", "bak inspect --input FILE|DIR [--platform PLATFORM] [--instance INSTANCE] [--staging-dir DIR] [--timeout-ms MS]"},
             {"summary", QStringLiteral("通过后台工作助手读取指定恢复链路的备份清单。")},
             {"options", QJsonObject{{"--input", QStringLiteral("与所选平台匹配的备份文件或目录。通用 BAK 在目录内递归查找 .bak。")},
-                {"--platform", QStringLiteral("bak（默认）、t3（用友 T3/T6，别名 t6）、u8、tplus、kis-pro、inspur、xinzhongda、qiyou3e（企友 3E ZIP / BAK，本机恢复）、jinsui（航天金穗财税通 .001/.temp，数据重建）、suda-3000（自动识别并登记）、suda-5000（5000 恢复并登记）、suda-3000-pro、suda-3000-std、suda-v3-industrial、suda-v3、suda-v5、suda-v7、suda-5000-pro、suda-7000。")},
-                {"--instance", QStringLiteral("平台恢复可在读取时指定本机实例。默认使用 .，或唯一发现的命名实例。通用 BAK 在 restore 指定。")},
+                {"--platform", QStringLiteral("bak（默认）、t3（用友 T3/T6，别名 t6）、u8、tplus、kis-pro、inspur、xinzhongda、aisino-a6（航天信息 A6 DAT / BAK，别名 a6，本机恢复）、qiyou3e（企友 3E ZIP / BAK，本机恢复）、jinsui（航天金穗财税通 .001/.temp，数据重建）、suda-3000（自动识别并登记）、suda-5000（5000 恢复并登记）、suda-3000-pro、suda-3000-std、suda-v3-industrial、suda-v3、suda-v5、suda-v7、suda-5000-pro、suda-7000。")},
+                {"--instance", QStringLiteral("平台恢复自动匹配兼容的本机实例，也可指定。通用 BAK 按备份集推荐实例，在 restore 指定。")},
                 {"--staging-dir", QStringLiteral("SQL Server 服务可读取的暂存目录，默认沿用工作助手配置。")},
                 {"--timeout-ms", QStringLiteral("等待清单的上限，默认 310000 毫秒。")}}},
             {"examples", QJsonArray{".\\LemonWorkToolCli.exe bak inspect --input 'D:\\Backup\\accounting.bak'",
@@ -984,6 +1020,11 @@ QJsonArray toolCommandHelp()
             {"options", QJsonObject{{"--job-id", QStringLiteral("bak restore 返回的 jobId，省略时查最近任务。")},
                 {"--timeout-ms", QStringLiteral("单次查询默认等待 5000 毫秒。")}}},
             {"examples", QJsonArray{".\\LemonWorkToolCli.exe bak status --job-id $restore.data.jobId"}}},
+        QJsonObject{{"name", "bak runheng"}, {"usage", "bak runheng --input FILE --output-dir DIR"},
+            {"summary", QStringLiteral("离线恢复润衡单账套 ACD，原样保留凭证状态，生成导账用 rhsj/Rhzw01.db。")},
+            {"options", QJsonObject{{"--input", QStringLiteral("ZW 加两位编号开头的 .acd 文件。")},
+                {"--output-dir", QStringLiteral("在该目录下新建“备份文件名_RunHeng”子目录，拒绝覆盖。")}}},
+            {"examples", QJsonArray{".\\LemonWorkToolCli.exe bak runheng --input 'D:\\input\\ZW01.acd' --output-dir 'D:\\output'"}}},
         QJsonObject{{"name", "access lixin"}, {"usage", "access lixin --input FILE --output-dir DIR"},
             {"summary", QStringLiteral("将利信单账套 LBK 转为导账用 LexsenMain.mdb 和 LX编号.mdb。emptyTables 列出为查询补建的空表。")},
             {"options", QJsonObject{{"--input", QStringLiteral("利信 .LBK 文件（zlx 版本 1）。")},
@@ -1045,6 +1086,7 @@ CliResult runToolCommand(const CliArguments &args)
     if (name == "packages status") return runPackagesCommand(args, "packages.status");
     if (name == "db clear") return runDatabaseCommand(args,false);
     if (name == "db status") return runDatabaseCommand(args,true);
+    if (name == "bak runheng") return convertRunHengBackup(args);
     if (name == "bak recover") return runBakCommand(args, "recover");
     if (name == "bak inspect") return runBakCommand(args, "inspect");
     if (name == "bak restore") return runBakCommand(args, "restore");

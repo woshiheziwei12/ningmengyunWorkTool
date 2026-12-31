@@ -1,0 +1,8 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Target Name="DeployRunHeng" AfterTargets="Build" Condition="'$(DesignTimeBuild)'!='true'">
+    <ItemGroup>
+      <RunHengFile Include="$(MSBuildThisFileDirectory)runtime\blank.dat;$(MSBuildThisFileDirectory)runtime\dbeng9.exe;$(MSBuildThisFileDirectory)runtime\dbserv9.dll;$(MSBuildThisFileDirectory)runtime\dbctrs9.dll;$(MSBuildThisFileDirectory)runtime\dbodbc9.dll;$(MSBuildThisFileDirectory)runtime\dblgen9.dll;$(MSBuildThisFileDirectory)runtime\dblgzh9.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(RunHengFile)" DestinationFolder="$(OutDir)RunHeng\" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

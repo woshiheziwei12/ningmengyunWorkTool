@@ -97,6 +97,81 @@ namespace LemonCapture
             }
             window.Size=original;
         }
+        static Process IdleTarget()
+        {
+            return Process.Start(new ProcessStartInfo(Application.ExecutablePath,"--wait-for-eof"){
+                UseShellExecute=false,RedirectStandardInput=true,CreateNoWindow=true
+            });
+        }
+        // Called from test_https.py in a temporary directory with a mock OS
+        // redirector. The only target is a child created by the test itself.
+        static void TestReadyPipe()
+        {
+            using(var signal=new System.Threading.AutoResetEvent(false))
+            using(var engine=new Session(_=>signal.Set()))
+            using(var target=IdleTarget()) {
+                try {
+                    Check(signal.WaitOne(12000) && engine.Loaded && !engine.Ready,"LOADED before forwarding");
+                    var watch=Stopwatch.StartNew();
+                    engine.SelectTarget(Process.GetProcessById(target.Id),null,watch);
+                    engine.Activate();
+                    Check(signal.WaitOne(8000) && engine.Ready && engine.WasWarm,"READY after sending PID");
+                    Console.WriteLine("WARM READY "+engine.ReadyMs+" ms (mock redirector)");
+                    engine.Stop();
+                    Check(System.Threading.SpinWait.SpinUntil(()=>engine.Done,5000),"engine stops on pipe close");
+                } finally {
+                    target.StandardInput.Close();
+                    target.WaitForExit(3000);
+                }
+            }
+        }
+        static void TestWarmup()
+        {
+            var flags=BindingFlags.Instance|BindingFlags.NonPublic;
+            using(var ui=new MainWindow()) {
+                object Field(string name)=>typeof(MainWindow).GetField(name,flags).GetValue(ui);
+                void WaitUntil(Func<bool> condition) {
+                    var watch=Stopwatch.StartNew();
+                    while(!condition() && !ui.IsDisposed && watch.ElapsedMilliseconds<15000) {
+                        Application.DoEvents();
+                        System.Threading.Thread.Sleep(5);
+                    }
+                    if(ui.IsDisposed) throw new InvalidOperationException("Warmup test window was closed");
+                    if(!condition()) throw new TimeoutException("Warmup timed out: "+Field("phase")+" "+Field("lastState")+" "+Field("standbyNote"));
+                }
+                ((NotifyIcon)Field("tray")).Visible=false;
+                ui.ShowInTaskbar=false;ui.Opacity=0;ui.Show();
+                WaitUntil(()=>Field("standby") is Session s && s.Loaded);
+                var first=(Session)Field("standby");
+                Check(Field("session")==null && !first.Ready && !first.Done &&
+                    !((Button)Field("stop")).Enabled,"warmup alone never reports a live session");
+                first.Stop();
+                WaitUntil(()=>Field("standby")==null);
+                var rows=(List<Record>)Field("rows");
+                rows.Add(new Record{Url="preserved"});
+                // Select a separate process, then cancel before pumping LOADED.
+                using(var target=IdleTarget()) {
+                    try {
+                        typeof(MainWindow).GetMethod("StartTarget",flags).Invoke(ui,new object[]{target.Id});
+                        Check(Field("session") is Session active && !active.Ready,"early selection waits for startup");
+                        ((Button)Field("stop")).PerformClick();
+                        Check(((Session)Field("session")).Stopping,"cancel closes engine input immediately");
+                        WaitUntil(()=>Field("session")==null && Field("standby") is Session s && s.Loaded);
+                        Check(rows.Count==1 && rows[0].Url=="preserved" && Field("standby")!=first,
+                            "cancel preserves old rows and prepares a fresh engine");
+                        var next=(Session)Field("standby");
+                        next.SelectTarget(Process.GetProcessById(target.Id),null,Stopwatch.StartNew());
+                        target.StandardInput.Close();
+                        Check(target.WaitForExit(3000),"fixture exited before activation");
+                        bool rejected=false;
+                        try {next.Activate();} catch(InvalidOperationException) {rejected=true;}
+                        Check(rejected && !next.Ready,"exited target rejected before forwarding");
+                    } finally {
+                        if(!target.HasExited) target.StandardInput.Close();
+                    }
+                }
+            }
+        }
         static void TestDesktop()
         {
             Check(DesktopLink.Connect(Array.Empty<string>())==null,"standalone window ignores assisted requests");
@@ -249,6 +324,8 @@ namespace LemonCapture
                 Windows.SetProcessDPIAware();
                 Application.EnableVisualStyles();
                 if(args.Length>0 && args[0]=="--target") return Target();
+                if(args.Length==1 && args[0]=="--wait-for-eof") {Console.ReadLine();return 0;}
+                if(args.Length==1 && args[0]=="--check-ready-pipe") {TestReadyPipe();return 0;}
                 if(args.Length==2 && args[0]=="--check-chrome") {
                     using(var root=Process.GetProcessById(int.Parse(args[1]))) {
                         using(var child=Session.BrowserNetworkService(root)) {
@@ -264,7 +341,8 @@ namespace LemonCapture
                       !Session.IsNetworkService("chrome.exe --type=utility --utility-sub-type=network.mojom.NetworkServiceFake") &&
                       !Session.IsNetworkService(null),"exclude renderers, unrelated processes and missing command lines");
                 Check(!Session.IsBrowser("LemonAcctImporter") && Session.IsBrowser("Chrome") && Session.IsBrowser("msedge"),"ordinary applications retain single-process scope");
-                Check(MainWindow.CaptureStatus(0,null).Contains("等待"),"idle proxy must report waiting for the first request");
+                TestWarmup();
+                Check(MainWindow.CaptureStatus(0,null).Contains("抓包已就绪"),"ready for the first request");
                 Check(MainWindow.CaptureStatus(3,null).Contains("3"),"captured request count");
                 Check(MainWindow.CaptureStatus(0,"TLS 失败").Contains("TLS 失败"),"TLS warning visible before first request");
                 foreach(var body in new[]{"page=1&password=private&%74oken=a%2Bb&flag",

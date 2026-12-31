@@ -10,6 +10,7 @@ struct PlatformBackupCatalog
     QString instance;
     QString error;
     QJsonArray entries;
+    bool retryAnotherInstance = false;
     std::function<T3RestoreResult(int, const QString &)> restore;
     std::function<T3RestoreResult()> restoreYears;
 };

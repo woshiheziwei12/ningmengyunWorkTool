@@ -20,6 +20,8 @@ $case.attachmentErrors
 $case.fields | Select-Object 问题描述,原软件名称,导账方式,创建时间,导账失败原因,结果反馈,数据包补充说明,备注说明,补充说明 | ConvertTo-Json -Depth 12
 ```
 
+需要单独取某个附件或补下失败项时，用 `& $fetch -Number $number -ListAttachments` 查看 `attachments`，核对列、名称和大小后，用 `& $fetch -Number $number -AttachmentId $attachmentId` 下载列表中对应的 `attachmentId`。有 `resumeBytes` 的大文件会自动校验断点。单项请求只核对该项的 `complete`、`files` 和 `attachmentErrors`，不重复取其他成功项。
+
 - 原表为 `s3_Ac8ANgaLAEgCNDyEMc0DMTX6BjDqg`，子表 `q979lj`，分享视图 `vukaF8`。查询按原表自动编号精确匹配。其他可读列在 `fields` 中，按需查看。工作台隐藏账号密码备注和用户昵称/手机号列。
 - 这一步仅下载企微资料，`feedback.code=deferred` 和 `complete=false` 属于预期。核对 `attachmentErrors`，不要因此重复下载或跳过截图。
 

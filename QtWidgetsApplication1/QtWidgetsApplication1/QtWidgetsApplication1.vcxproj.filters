@@ -51,6 +51,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Common\RestorePreferences.h" />
+    <ClInclude Include="Common\RestoreForm.h" />
+    <ClInclude Include="Common\LogicalRestoreTarget.h" />
     <ClInclude Include="Common\SqlRestoreRouting.h" />
     <ClInclude Include="Common\SqlBackupCompatibility.h" />
     <ClInclude Include="Common\SqlServer211.h" />
@@ -203,9 +205,13 @@
     <ClCompile Include="Common\importpackagehistory.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <QtMoc Include="RunHengRestoreWidget.h" />
+    <ClCompile Include="RunHengRestoreWidget.cpp" />
     <QtMoc Include="LixinRestoreWidget.h" />
     <ClCompile Include="LixinRestoreWidget.cpp" />
     <ClInclude Include="Common\LixinBackupConverter.h" />
+    <ClInclude Include="Common\RunHengBackupConverter.h" />
+    <ClCompile Include="Common\RunHengBackupConverter.cpp" />
     <ClInclude Include="Common\QiyouBackupArchive.h" />
     <ClCompile Include="Common\LixinBackupConverter.cpp" />
     <ClCompile Include="Common\access2003converter.cpp">

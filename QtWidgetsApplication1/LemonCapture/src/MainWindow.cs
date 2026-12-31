@@ -16,6 +16,9 @@ namespace LemonCapture
         static readonly Color Navy=Color.FromArgb(23,42,66), Teal=Color.FromArgb(0,119,109);
         static readonly Color Blue=Color.FromArgb(43,99,155);
         static readonly Color DisabledText=Color.FromArgb(64,83,104);
+        static readonly Color Info=Color.FromArgb(186,214,225), Waiting=Color.FromArgb(255,213,132),
+            ReadyColor=Color.FromArgb(116,240,190);
+        readonly ToolTip startupInfo=new ToolTip();
         readonly Label title=new Label(), state=new Label(), foot=new Label();
         readonly TextBox search=new TextBox();
         readonly Button pick=new Button(), stop=new Button(), import=new Button();
@@ -31,10 +34,12 @@ namespace LemonCapture
         readonly Icon idleIcon=CaptureIcon(Teal), activeIcon=CaptureIcon(Color.FromArgb(198,55,52));
         bool trayHintShown, exiting;
         readonly int self=Process.GetCurrentProcess().Id;
-        Session session;
+        Session session, standby;
+        readonly bool preheat;
+        string standbyNote;
         int candidate, size, evicted;
         bool dragging, refreshing;
-        string targetName="未选择目标", lastState="拖动准星到要调试的窗口，松开即开始抓包。按 Esc 取消。";
+        string targetName="未选择目标", lastState="拖动准星选窗，等抓包就绪后再操作。";
         string previousTarget;
         bool waitingForEngine;
         DateTime stopAt;
@@ -83,6 +88,7 @@ namespace LemonCapture
         internal MainWindow(Action<int> startTarget=null,DesktopLink link=null)
         {
             desktop=link;
+            preheat=startTarget==null;
             this.startTarget=startTarget??StartTarget;
             Text="LemonCapture   ·   网络调试";
             using(var identity=WindowsIdentity.GetCurrent())
@@ -153,7 +159,7 @@ namespace LemonCapture
                 ActionButton("清空",Blue,(s,e)=>ClearRows()),
                 ActionButton("7 天历史",Blue,(s,e)=>OpenHistory()),
                 ActionButton("证书说明",Blue,(s,e)=>CertificateHelp())});
-            Shown+=(s,e)=>CheckOffer();
+            Shown+=(s,e)=>{PrepareEngine();CheckOffer();};
             var split=new SplitContainer {Dock=DockStyle.Fill,Orientation=Orientation.Horizontal,
                 Size=new Size(1000,500),SplitterDistance=245,Panel1MinSize=90,Panel2MinSize=110,SplitterWidth=8};
             grid.Dock=DockStyle.Fill; grid.RowHeadersVisible=false;grid.ReadOnly=true;
@@ -210,7 +216,65 @@ namespace LemonCapture
             if(exiting || IsDisposed || Disposing) return;
             if(!Visible) Show();
             if(WindowState==FormWindowState.Minimized) WindowState=FormWindowState.Normal;
+            PrepareEngine();
             Activate();
+        }
+        void PrepareEngine()
+        {
+            if(!preheat || exiting || session!=null || standby!=null) return;
+            standbyNote=null;
+            try {standby=new Session(EngineChanged);}
+            catch(Exception) {standbyNote="预热不可用，选窗后重试";}
+            UpdateStatus();
+        }
+        void MaintainStandby()
+        {
+            if(standby==null) return;
+            if(standby.Done) {
+                standbyNote=standby.Stopping?"预热已休眠":(standby.Warning??"预热已退出，选窗后重试");
+                standby.Dispose();
+                standby=null;
+                UpdateStatus();
+            } else if(standby.Expired && !dragging && request==null && !standby.Stopping) {
+                standby.Stop();
+                UpdateStatus();
+            }
+        }
+        // Called on the pipe reader thread. Never block it on the UI thread or
+        // let a delayed notification activate a newer target.
+        void EngineChanged(Session source)
+        {
+            try {
+                BeginInvoke(new Action(()=>{
+                    if(IsDisposed || exiting) return;
+                    if(source==standby) UpdateStatus();
+                    else if(source==session) AdvanceStartup();
+                }));
+            } catch(InvalidOperationException) { /* Window already closed. */ }
+        }
+        void AdvanceStartup()
+        {
+            if(!waitingForEngine || session.Stopping || session.Done) return;
+            if(session.Loaded && !session.Ready) {
+                try {
+                    session.Activate();
+                    lastState="正在启动网络转发，请稍候…";
+                } catch(Exception err) {
+                    session.Warning="无法启动转发  ·  "+err.Message;
+                    Stop();
+                    return;
+                }
+            }
+            if(session.Ready) {
+                waitingForEngine=false;
+                ClearRows();search.Clear();phase="running";
+                startupInfo.SetToolTip(state,session.Timings);
+                lastState=CaptureStatus(0,session.Warning);
+                Task.Run(session.SaveTimings);
+                nextReport=DateTime.MinValue;
+                ReportProgress();
+            }
+            UpdateStatus();
         }
         void ExitTool()
         {
@@ -313,16 +377,21 @@ namespace LemonCapture
         {
             if (dragging) return;
             title.Text=targetName;
-            state.Text=lastState;
+            bool active=session!=null || request!=null;
+            bool running=session!=null && phase=="running";
+            bool warming=standby!=null && !standby.Loaded && !standby.Stopping;
+            string idle=standby==null?standbyNote:standby.Stopping?"预热已休眠":warming?"正在预热":"预热完成";
+            state.ForeColor=running && session.Warning==null ? ReadyColor : active || warming ? Waiting : Info;
+            state.Text=active ? lastState+(running?"    ·    就绪耗时 "+session.ReadyMs+" ms":"")
+                : (idle==null?"":idle+"    ·    ")+lastState;
             pick.Enabled=session==null && request==null;
             pick.Text=request==null?"拖动选窗":"AI 调试";
             pick.Padding=request==null?new Padding(28,0,0,0):Padding.Empty;
             import.Enabled=session==null && request==null;
-            stop.Text=request!=null && session==null?"取消启动":"停止抓包";
+            stop.Text=active && phase=="starting"?"取消启动":"停止抓包";
             stop.Enabled=session!=null ? !session.Stopping : request!=null;
             trayStop.Text=stop.Text;
             trayStop.Enabled=stop.Enabled;
-            bool active=session!=null || request!=null;
             var icon=active?activeIcon:idleIcon;
             if(tray.Icon!=icon) tray.Icon=icon;
             string status=!active?"空闲":phase=="saving"?"正在停止":phase=="starting"?"正在启动":"正在抓包";
@@ -332,9 +401,11 @@ namespace LemonCapture
         void BeginPick(object sender,MouseEventArgs e)
         {
             if (e.Button!=MouseButtons.Left || session!=null || request!=null) return;
+            PrepareEngine();
             dragging=true; candidate=0;pick.Capture=true;
             Cursor.Current=Cursors.Cross;
-            title.Text="将准星拖到目标窗口";state.Text="松开即开始抓包  ·  Esc 取消";
+            state.ForeColor=Info;
+            title.Text="将准星拖到目标窗口";state.Text="松开选窗，等抓包就绪后再操作  ·  Esc 取消";
         }
         void MovePick(object sender,MouseEventArgs e)
         {
@@ -347,7 +418,7 @@ namespace LemonCapture
             if(id==candidate) return;
             try {using(var app=Process.GetProcessById(id)) {
                 title.Text=app.ProcessName+".exe    ·    PID "+id;
-                state.Text="松开即开始抓包  ·  Esc 取消"
+                state.Text="松开选窗，等抓包就绪后再操作  ·  Esc 取消"
                     +(Session.IsBrowser(app.ProcessName)?"  ·  此浏览器实例的其他标签页和下载也在范围内":"")
                     +(rows.Count>0?"  ·  启动成功后替换列表":"");
                 candidate=id;
@@ -367,6 +438,7 @@ namespace LemonCapture
         int currentPid;
         void StartTarget(int pid)
         {
+            var elapsed=Stopwatch.StartNew();
             Process app=null,network=null;
             try {
                 app=Process.GetProcessById(pid);
@@ -379,10 +451,18 @@ namespace LemonCapture
                 if(network!=null) name+="    ·    网络 PID "+network.Id;
                 bool trusted=Session.Trusted();
                 if(request!=null) archive=new AssistedArchive(CaptureHistory.Folder,request.Id);
-                session=new Session(app,network); app=null; network=null;
+                if(standby!=null && (standby.Done || standby.Stopping)) {
+                    standby.Dispose(); standby=null;
+                }
+                if(standby==null) standby=new Session(EngineChanged);
+                standby.SelectTarget(app,network,elapsed);
+                session=standby; standby=null; app=null; network=null;
+                startupInfo.SetToolTip(state,null);
                 currentPid=pid;phase="starting";targetEnded=false;
                 previousTarget=targetName; waitingForEngine=true; targetName=name;
-                lastState="正在启动调试引擎…"+(trusted?"":"  ·  Windows 尚未信任调试证书，HTTPS 可能失败。");
+                lastState="正在加载调试引擎，请稍候…";
+                if(!trusted) foot.Text="Windows 尚未信任调试证书，HTTPS 可能失败。";
+                AdvanceStartup();
             } catch(Exception err) { lastState="无法开始抓包  ·  "+err.Message;FinishRequest("failed"); }
             finally {app?.Dispose();network?.Dispose();}
             UpdateStatus();
@@ -402,7 +482,7 @@ namespace LemonCapture
         internal static string CaptureStatus(int count, string warning)
         {
             if(warning!=null) return "已收到 "+count+" 条    ·    "+warning;
-            return count==0 ? "等待首条请求    ·    请刷新页面或发起新连接。已有连接和本地缓存可能没有记录。"
+            return count==0 ? "抓包已就绪    ·    可以操作目标窗口，等待首条请求"
                             : "正在抓包    ·    已收到 "+count+" 条 HTTP / HTTPS 记录";
         }
         void Poll()
@@ -410,6 +490,7 @@ namespace LemonCapture
             if(desktop!=null && desktop.Exited && !exiting) {
                 ExitTool();return;
             }
+            MaintainStandby();
             CheckOffer();
             ReportProgress();
             if(session==null) return;
@@ -423,7 +504,8 @@ namespace LemonCapture
                 catch(Exception ex) {lastState="停止失败，请检查引擎 PID "+session.EngineId+"  "+ex.Message;UpdateStatus();return;}
                 if(waitingForEngine) { targetName=previousTarget; waitingForEngine=false; }
                 else Drain();
-                lastState=stopped?"已停止，保留当前记录。":(session.Warning??"启动失败或引擎已退出，请检查 Windows 授权和引擎安装。");
+                lastState=stopped?(started?"已停止，保留当前记录。":session.Warning??"已取消启动，保留当前记录。")
+                    :(session.Warning??"启动失败或引擎已退出，请检查 Windows 授权和引擎安装。");
                 if(stopped && targetEnded) lastState="目标进程或网络服务已退出。已停止抓包，请重新拖选。";
                 session=null;
                 if(request!=null) {
@@ -437,10 +519,9 @@ namespace LemonCapture
                     FinishRequest(outcome);
                 }
                 if(exiting) {Close();return;}
+                if(stopped || started) PrepareEngine();
             } else {
-                if(waitingForEngine && session.Ready && !session.Stopping) {
-                    waitingForEngine=false; ClearRows(); search.Clear();phase="running";
-                }
+                if(waitingForEngine && session.Loaded) AdvanceStartup();
                 if(!waitingForEngine) Drain();
                 if(!session.Stopping && session.Ready)
                     lastState=CaptureStatus(rows.Count+evicted,session.Warning);
@@ -590,7 +671,7 @@ namespace LemonCapture
                     desktop.ExportFilteredRequested-=ExportFiltered;
                 }
                 pulse.Dispose();tray.Visible=false;tray.Dispose();trayMenu.Dispose();idleIcon.Dispose();activeIcon.Dispose();
-                mark.Dispose();session?.Dispose();archive?.Dispose();
+                startupInfo.Dispose();mark.Dispose();standby?.Dispose();session?.Dispose();archive?.Dispose();
             }
             base.Dispose(disposing);
         }

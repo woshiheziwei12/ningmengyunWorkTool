@@ -7,6 +7,8 @@
 #include "Common/repairpathsettings.h"
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -28,7 +30,85 @@
 #include <QThread>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <exception>
+
+struct U8RestoreWidget::RestoreRequest
+{
+    T3SqlConnection options;
+    T3BackupAnalysis analysis;
+    QVector<T3RestoreSelection> selected;
+    QString data, logs;
+};
+
+static bool confirmU8Cleanup(QWidget* parent, const DatabaseCleaner::Catalog& catalog, int restoreCount)
+{
+    QDialog dialog(parent);
+    dialog.setWindowTitle(QStringLiteral("清空当前实例并恢复 U8 备份？"));
+    dialog.setMinimumWidth(490);
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(20, 18, 20, 18);
+    layout->setSpacing(12);
+    auto* title = new QLabel(QStringLiteral("将永久删除当前实例的全部 %1 个非系统数据库及快照")
+        .arg(catalog.databases.size()), &dialog);
+    title->setProperty("state", "error");
+    title->setStyleSheet("font-weight: bold; font-size: 15px;");
+    title->setWordWrap(true);
+    layout->addWidget(title);
+    auto* reason = new QLabel(QStringLiteral(
+        "UFSystem 控制表与 U8 不兼容，尚未恢复目标库。\n"
+        "是否清空 %1（%2），再恢复所选的 %3 个数据库？")
+        .arg(catalog.server, catalog.localInstance).arg(restoreCount), &dialog);
+    reason->setTextFormat(Qt::PlainText);
+    reason->setWordWrap(true);
+    layout->addWidget(reason);
+    QStringList names;
+    for (const auto& db : catalog.databases)
+        names << (db.sourceId ? QStringLiteral("【快照】") : QStringLiteral("【数据库】")) + db.name;
+    auto* list = new QPlainTextEdit(names.join('\n'), &dialog);
+    list->setReadOnly(true);
+    list->setAcceptDrops(false);
+    list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    list->setMinimumHeight(100);
+    list->setMaximumHeight(qBound(100, 30 + names.size() * list->fontMetrics().lineSpacing(), 220));
+    layout->addWidget(list);
+    auto* warning = new QLabel(QStringLiteral("与本账套无关的数据库也会删除。清空时会断开连接并回滚未提交的事务。"
+        "即使随后恢复失败，删除也无法撤销。"), &dialog);
+    warning->setWordWrap(true);
+    layout->addWidget(warning);
+    auto* buttons = new QDialogButtonBox(&dialog);
+    auto* clear = new QPushButton(QStringLiteral("确认清空并恢复"), buttons);
+    clear->setProperty("dangerButton", true);
+    clear->setAutoDefault(false);
+    buttons->addButton(clear, QDialogButtonBox::DestructiveRole);
+    auto* cancel = buttons->addButton(QStringLiteral("取消"), QDialogButtonBox::RejectRole);
+    cancel->setDefault(true);
+    cancel->setFocus();
+    layout->addWidget(buttons);
+    dialog.resize(510, layout->minimumSize().height() + list->maximumHeight() - list->minimumHeight() + 32);
+    QObject::connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+    QObject::connect(clear, &QPushButton::clicked, &dialog, &QDialog::accept);
+    return dialog.exec() == QDialog::Accepted;
+}
+
+static bool clearU8Instance(DatabaseCleaner::Session& session, const DatabaseCleaner::Catalog& confirmed,
+    const U8BackupRestorer::Cancel& cancel, const U8BackupRestorer::Progress& progress, QString* error)
+{
+    progress(QStringLiteral("正在核对并清空已确认的实例 %1…").arg(confirmed.server));
+    const auto removed = DatabaseCleaner::removeSelected(session, confirmed, cancel, [&](const DatabaseCleaner::ItemResult& item) {
+        progress(item.success ? QStringLiteral("已删除 %1").arg(item.name)
+            : QStringLiteral("删除 %1 失败，%2").arg(item.name, item.error));
+    }, DatabaseCleaner::Scope::EntireLocalInstance);
+    const int deleted = std::count_if(removed.items.cbegin(), removed.items.cend(),
+        [](const DatabaseCleaner::ItemResult& item) { return item.success; });
+    if (!removed.stopped && !cancel() && removed.error.isEmpty() && removed.remaining.isEmpty()
+        && deleted == confirmed.databases.size()) return true;
+
+    *error = QStringLiteral("已删除 %1 / %2 个数据库及快照，已停止后续恢复。").arg(deleted).arg(confirmed.databases.size());
+    if (!removed.error.isEmpty()) *error += '\n' + removed.error;
+    if (!removed.remaining.isEmpty()) *error += QStringLiteral("\n剩余数据库：") + removed.remaining.join(", ");
+    return false;
+}
 
 static QLineEdit* u8Edit(QWidget* parent,const char* name,const QString& placeholder={})
 {
@@ -74,7 +154,7 @@ U8RestoreWidget::U8RestoreWidget(QWidget* parent):QWidget(parent)
     auto* paths=new QFormLayout();paths->setRowWrapPolicy(QFormLayout::WrapLongRows);
     m_dataDirectory=u8Edit(this,"u8DataDirectory",QString::fromUtf8(u8"读取备份后自动填入服务器默认数据目录"));m_logDirectory=u8Edit(this,"u8LogDirectory",QString::fromUtf8(u8"服务器上的目录，不是本机上传路径"));
     paths->addRow(QString::fromUtf8(u8"服务器数据目录"),m_dataDirectory);paths->addRow(QString::fromUtf8(u8"服务器日志目录"),m_logDirectory);layout->addLayout(paths);
-    auto* note=new QLabel(QString::fromUtf8(u8"恢复后自动读取账套信息并登记 U8 采集控制库。重名时统一修改各行的三位账套号，保留 UFDATA 年度及 UFMeta 前缀。同名库拒绝覆盖；已有控制表须兼容 U8。仅用于数据采集，不用于启动 U8 软件。"),this);note->setWordWrap(true);layout->addWidget(note);
+    auto* note=new QLabel(QStringLiteral("恢复后自动登记 U8 采集控制库，仅用于数据采集。重名时请统一修改三位账套号，保留 UFDATA 年度及 UFMeta 前缀。若本地控制表不兼容，可在确认后清空当前实例的全部非系统数据库并继续恢复。"),this);note->setWordWrap(true);layout->addWidget(note);
     m_progress=new QProgressBar(this);m_progress->setRange(0,1);m_progress->setValue(0);layout->addWidget(m_progress);
     m_log=new QPlainTextEdit(this);m_log->setObjectName("u8RestoreLog");m_log->setReadOnly(true);m_log->setAcceptDrops(false);m_log->viewport()->setAcceptDrops(false);m_log->setMinimumHeight(160);layout->addWidget(m_log);
     auto* actions=new QHBoxLayout();m_backButton=new QPushButton(QString::fromUtf8(u8"返回"),this);m_stopButton=new QPushButton(QString::fromUtf8(u8"取消读取"),this);
@@ -101,7 +181,7 @@ U8RestoreWidget::U8RestoreWidget(QWidget* parent):QWidget(parent)
     connect(m_testButton,&QPushButton::clicked,this,&U8RestoreWidget::testConnection);
     connect(m_analyzeButton,&QPushButton::clicked,this,&U8RestoreWidget::analyzeBackup);
     connect(m_restoreButton,&QPushButton::clicked,this,&U8RestoreWidget::restoreSelected);
-    connect(m_stopButton,&QPushButton::clicked,this,[this](){if(m_stop)m_stop->store(true);m_stopButton->setEnabled(false);m_log->appendPlainText(QString::fromUtf8(u8"已请求停止；正在执行的数据库恢复会完成后停止后续任务。"));});
+    connect(m_stopButton,&QPushButton::clicked,this,[this](){if(m_stop)m_stop->store(true);m_stopButton->setEnabled(false);m_log->appendPlainText(QStringLiteral("已请求停止，当前数据库操作结束后不再继续。"));});
     connect(m_backButton,&QPushButton::clicked,this,&U8RestoreWidget::backToMain);
     RestorePreferences::bindStaging(m_staging);
     connect(m_source,&QLineEdit::editingFinished,this,[this](){const QFileInfo file(m_source->text().trimmed());if(file.isFile()){RestorePreferences::setBackupDirectory(file.absolutePath());refreshSharedInput();}});
@@ -236,12 +316,63 @@ void U8RestoreWidget::restoreSelected()
     const QString error=U8BackupRestorer::validateSelections(selected);if(!error.isEmpty()){m_log->appendPlainText(error);return;}
     const auto options=connectionOptions();const auto analysis=m_analysis;const QString data=m_dataDirectory->text().trimmed(),logs=m_logDirectory->text().trimmed();
     if(data.isEmpty()||logs.isEmpty()){m_log->appendPlainText(QString::fromUtf8(u8"请填写服务器上的数据目录和日志目录。"));return;}
-    auto result=std::make_shared<T3RestoreResult>();m_stop=std::make_shared<std::atomic_bool>(false);const auto stop=m_stop;setBusy(true,true);
-    m_worker=QThread::create([this,options,analysis,selected,data,logs,result,stop](){
-        try{*result=U8BackupRestorer::restore(options,analysis,selected,data,logs,[stop](){return stop->load();},[this](const QString& message){emit operationLog(message);});}
-        catch(...){result->error=QString::fromUtf8(u8"恢复发生异常。请检查服务器数据库状态，已完成的数据库予以保留。");}
+    m_stop=std::make_shared<std::atomic_bool>(false);
+    setBusy(true,true);
+    startRestore({options, analysis, selected, data, logs});
+}
+void U8RestoreWidget::startRestore(const RestoreRequest& request, const DatabaseCleaner::Catalog& confirmed)
+{
+    const auto result = std::make_shared<T3RestoreResult>();
+    const auto preview = std::make_shared<DatabaseCleaner::Catalog>();
+    const auto stop = m_stop;
+    m_worker=QThread::create([this, request, confirmed, result, preview, stop, open = m_openLocal, restore = m_restore]() {
+        const auto cancel = [stop]() { return stop->load(); };
+        const auto report = [this](const QString& message) { emit operationLog(message); };
+        // The first pass only reads the catalog. After confirmation, rerun the original
+        // backup checks and clear only if the same instance still has a schema conflict.
+        const auto conflict = [&](const QString& server, QString* error) {
+            const auto& endpoint = request.options.server;
+            if (cancel() || !LocalSqlInstances::isLocalEndpoint(endpoint) || endpoint != request.analysis.targetServer
+                || server.isEmpty() || server.compare(request.analysis.server.name, Qt::CaseInsensitive) != 0) return false;
+            auto session = open(endpoint);
+            if (!session) { *error = QStringLiteral("无法连接目标实例，未清理数据库。"); return false; }
+            if (!confirmed.databases.isEmpty())
+                return clearU8Instance(*session, confirmed, cancel, report, error);
+
+            const auto catalog = session->read();
+            if (!catalog.error.isEmpty()) {
+                *error = QStringLiteral("U8 控制表不兼容，读取清理清单失败。%1").arg(catalog.error);
+                return false;
+            }
+            if (catalog.target != DatabaseCleaner::Target::Local || catalog.localInstance != endpoint
+                || catalog.server != server || !std::any_of(catalog.databases.cbegin(), catalog.databases.cend(),
+                    [](const DatabaseCleaner::Database& db) { return db.name.compare("UFSystem", Qt::CaseInsensitive) == 0; })) {
+                *error = QStringLiteral("无法核对目标实例或 UFSystem，已停止，未清理数据库。");
+                return false;
+            }
+            *preview = catalog;
+            return false;
+        };
+        try {
+            *result = restore(request.options, request.analysis, request.selected, request.data, request.logs,
+                cancel, report, QStringLiteral("UFSystem"), conflict);
+        } catch (...) {
+            preview->databases.clear();
+            result->error = QStringLiteral("操作异常，已停止。请检查实例中的数据库及上方日志。");
+        }
     });m_worker->setParent(this);
-    connect(m_worker,&QThread::finished,this,[this,result,selected](){
+    connect(m_worker,&QThread::finished,this,[this,result,request,preview,stop](){
+        const auto& selected = request.selected;
+        if (!preview->databases.isEmpty() && result->items.isEmpty() && !result->stopped && !stop->load()) {
+            m_log->appendPlainText(QStringLiteral("UFSystem 控制表与 U8 不兼容，尚未恢复目标库。"));
+            if (confirmU8Cleanup(this, *preview, selected.size()) && !stop->load()) {
+                m_log->appendPlainText(QStringLiteral("已确认清空当前实例，正在重新校验备份和数据库清单…"));
+                m_stopButton->setText(QStringLiteral("停止后续清理和恢复"));
+                startRestore(request, *preview);
+                return;
+            }
+            result->error = QStringLiteral("已取消清理，未删除任何数据库，未恢复目标库。");
+        }
         m_worker=nullptr;setBusy(false);int count=0;for(const auto& item:result->items)if(item.success)++count;
         const bool ok=result->error.isEmpty()&&!result->stopped&&count==selected.size();m_progress->setValue(ok?1:0);
         m_log->appendPlainText(QString::fromUtf8(u8"恢复结束：完整成功 %1 / 选择 %2。%3").arg(count).arg(selected.size()).arg(result->stopped?QString::fromUtf8(u8"已停止后续任务。"):QString()));

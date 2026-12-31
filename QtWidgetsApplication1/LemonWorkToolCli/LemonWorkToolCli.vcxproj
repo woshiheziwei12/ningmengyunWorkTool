@@ -123,6 +123,8 @@
     <ClCompile Include="..\QtWidgetsApplication1\Common\WecomDocumentReader.cpp" />
     <ClCompile Include="..\QtWidgetsApplication1\Common\WecomSessionStore.cpp" />
     <ClInclude Include="..\QtWidgetsApplication1\Common\LixinBackupConverter.h" />
+    <ClInclude Include="..\QtWidgetsApplication1\Common\RunHengBackupConverter.h" />
+    <ClCompile Include="..\QtWidgetsApplication1\Common\RunHengBackupConverter.cpp" />
     <ClCompile Include="..\QtWidgetsApplication1\Common\LixinBackupConverter.cpp">
       <MultiProcessorCompilation>false</MultiProcessorCompilation>
       <AdditionalIncludeDirectories>$(CommonProgramFiles)\System\ado;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -161,6 +163,7 @@
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
   <Import Project="..\Tools\JetRecovery\BuildJetRecovery.targets" />
+  <Import Project="..\QtWidgetsApplication1\ThirdParty\RunHeng\DeployRunHeng.targets" />
   <Target Name="DeployStandaloneWecom" AfterTargets="Build">
     <PropertyGroup>
       <CliQtSuffix Condition="'$(Configuration)'=='Debug'">d</CliQtSuffix>

@@ -3,7 +3,9 @@
 #include <QWidget>
 #include <atomic>
 #include <memory>
-class QComboBox;
+class LogicalRestoreTarget;
+class QProgressBar;
+namespace RestoreForm { class BackupDirectory; }
 class QLineEdit;
 class QLabel;
 class QPushButton;
@@ -33,8 +35,9 @@ private:
     QString droppedPath(const QMimeData* data) const;
     QLineEdit* m_source;
     QLineEdit* m_code;
-    QComboBox* m_target;
-    QComboBox* m_driver;
+    LogicalRestoreTarget* m_target;
+    RestoreForm::BackupDirectory* m_directory;
+    QProgressBar* m_progress;
     QLabel* m_summary;
     QTableWidget* m_table;
     QPlainTextEdit* m_log;

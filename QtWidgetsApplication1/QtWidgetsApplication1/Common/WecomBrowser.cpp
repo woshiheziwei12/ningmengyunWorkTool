@@ -97,6 +97,7 @@ void readCookies(ICoreWebView2CookieManager *manager, CookiesReply reply)
 // This object belongs to one hidden document peer. COM calls and the timer run on
 // the WebView thread. Only completion metadata crosses back to the worker.
 struct AttachmentDownload {
+    WecomBrowser *browser;
     WecomBrowser::DownloadReply reply;
     QUrl initial, current;
     QString name, path;
@@ -104,14 +105,18 @@ struct AttachmentDownload {
     int redirects = 0;
     bool gzip = false;
     int httpStatus = 0;
-    qint64 expected = 0;
+    qint64 expected = 0, first = 0, end = 0; // [first,end), end == 0 requests the entire file
+    int timeoutMs = 0, retries = 0;
+    qint64 retryAt = 0;
+    bool partial = false;
+    QString validator;
     QElapsedTimer elapsed, navigationEnded;
     qint64 lastReceived = 0;
     qint64 lastProgressMs = 0;
     QTimer timer;
     ComPtr<ICoreWebView2DownloadOperation> operation;
 
-    AttachmentDownload()
+    explicit AttachmentDownload(WecomBrowser *owner) : browser(owner)
     {
         QObject::connect(&timer, &QTimer::timeout, &timer, [this] { poll(); });
     }
@@ -163,11 +168,136 @@ struct AttachmentDownload {
             fail("invalid_attachment", QStringLiteral("附件跳转不受支持，请核对文件及登录状态。"));
     }
 
+    // A 206 at a nonzero offset is a continuation of an existing file to Chromium.
+    // Our download destination is an empty segment. Validate the server's 206 first,
+    // then present its unchanged body as one self-contained download to this peer.
+    bool adjusted = false, interceptionReady = false;
+    int serial = 0;
+    ComPtr<ICoreWebView2DevToolsProtocolEventReceiver> receiver;
+
+    bool acceptRange(const QString &range, const QString &encoding, const QString &etag)
+    {
+        const auto wanted = QStringLiteral("bytes %1-%2/%3").arg(first).arg(end-1).arg(expected);
+        if (!end || range != wanted || (!encoding.isEmpty() && encoding!="identity")) return false;
+        partial = true;
+        if (etag.startsWith('"') && etag.endsWith('"'))
+            validator = QString::fromLatin1(QCryptographicHash::hash(etag.toUtf8(),QCryptographicHash::Sha256).toHex());
+        return true;
+    }
+
+    static HRESULT protocol(ICoreWebView2 *web, LPCWSTR method, const QJsonObject &params,
+                            std::function<void(HRESULT)> done = {})
+    {
+        const auto json = QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)).toStdWString();
+        return web->CallDevToolsProtocolMethod(method,json.c_str(),
+            Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+                [done](HRESULT hr,LPCWSTR) -> HRESULT {
+                    if (done) done(hr);
+                    return S_OK;
+                }).Get());
+    }
+
+    void handleResponse(ICoreWebView2 *web, const QJsonObject &event)
+    {
+        const QJsonObject token{{"requestId",event["requestId"]}};
+        const auto url = QUrl(event["request"].toObject()["url"].toString(),QUrl::StrictMode);
+        if (!reply || !id || !first || url!=current || event["responseStatusCode"].toInt()!=206) {
+            if (FAILED(protocol(web,L"Fetch.continueRequest",token)) && reply)
+                fail("network_error",QStringLiteral("无法继续文档请求。"));
+            return;
+        }
+        httpStatus = 206;
+        const auto headers = event["responseHeaders"].toArray();
+        const auto header = [&](const QString &key) {
+            for (const auto &entry : headers) {
+                const auto item = entry.toObject();
+                if (item["name"].toString().compare(key,Qt::CaseInsensitive)==0)
+                    return item["value"].toString().trimmed();
+            }
+            return QString();
+        };
+        const auto disposition = header("Content-Disposition");
+        const auto type = header("Content-Type").section(';',0,0).trimmed().toLower();
+        const auto length = header("Content-Length");
+        const auto businessCode = header("X-C2C-RETCODE");
+        auto cancel = token;
+        cancel["errorReason"] = "Aborted";
+        if (WecomAttachment::businessError(businessCode)
+            || type=="text/html" || type=="application/xhtml+xml"
+            || (!length.isEmpty() && length.toLongLong()!=end-first)
+            || (WecomAttachment::downloadAgent(url) && !WecomAttachment::agentDispositionMatches(disposition,name))
+            || !acceptRange(header("Content-Range"),header("Content-Encoding").toLower(),header("ETag"))) {
+            protocol(web,L"Fetch.failRequest",cancel);
+            fail("invalid_file",QStringLiteral("分段响应与所选附件不符。"),businessCode);
+            return;
+        }
+        // Only local download metadata is needed. Do not forward credentials or tickets.
+        const QJsonArray localHeaders{
+            QJsonObject{{"name","Content-Type"},{"value","application/octet-stream"}},
+            QJsonObject{{"name","Content-Length"},{"value",QString::number(end-first)}},
+            QJsonObject{{"name","Content-Disposition"},{"value",disposition.isEmpty() ? QStringLiteral("attachment") : disposition}},
+            QJsonObject{{"name","Cache-Control"},{"value","no-store"}}};
+        auto params = token;
+        params["responseCode"] = 200;
+        params["responsePhrase"] = "OK";
+        params["responseHeaders"] = localHeaders;
+        adjusted = true;
+        const auto failed = [this,life=QPointer<QTimer>(&timer),seq=serial,core=ComPtr<ICoreWebView2>(web),cancel](HRESULT hr) {
+            if (SUCCEEDED(hr) || !life || seq!=serial || !reply) return;
+            protocol(core.Get(),L"Fetch.failRequest",cancel);
+            fail("range_unsupported",QStringLiteral("当前浏览器无法接收续传分段。"));
+        };
+        const auto hr = protocol(web,L"Fetch.continueResponse",params,failed);
+        if (FAILED(hr)) failed(hr);
+    }
+
+    void startRange(ICoreWebView2 *web, const std::function<void()> &navigate)
+    {
+        if (!first || interceptionReady) {
+            navigate();
+            return;
+        }
+        const QPointer<QTimer> life(&timer);
+        EventRegistrationToken token{};
+        if (!receiver && (FAILED(web->GetDevToolsProtocolEventReceiver(L"Fetch.requestPaused",&receiver))
+            || FAILED(receiver->add_DevToolsProtocolEventReceived(
+                Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
+                    [this,life](ICoreWebView2 *sender,ICoreWebView2DevToolsProtocolEventReceivedEventArgs *args) -> HRESULT {
+                        if (!life) return S_OK;
+                        LPWSTR raw = nullptr;
+                        args->get_ParameterObjectAsJson(&raw);
+                        const auto event = QJsonDocument::fromJson(QString::fromWCharArray(raw ? raw : L"").toUtf8()).object();
+                        CoTaskMemFree(raw);
+                        handleResponse(sender,event);
+                        return S_OK;
+                    }).Get(),&token)))) {
+            fail("range_unsupported",QStringLiteral("当前浏览器不支持续传分段。"));
+            return;
+        }
+        QJsonArray patterns;
+        for (const auto pattern : {"https://doc.weixin.qq.com/diskagent/download*",
+                                   "https://shfront.wxwork.qq.com/downloadobject*",
+                                   "https://doc.weixin.qq.com/webdisk/download*"})
+            patterns.append(QJsonObject{{"urlPattern",pattern},{"resourceType","Document"},{"requestStage","Response"}});
+        const auto enabled = [this,life,seq=serial,navigate](HRESULT hr) {
+            if (!life || seq!=serial || !reply) return;
+            if (FAILED(hr)) {
+                fail("range_unsupported",QStringLiteral("当前浏览器不支持续传分段。"));
+                return;
+            }
+            interceptionReady = true;
+            navigate();
+        };
+        const auto hr = protocol(web,L"Fetch.enable",{{"patterns",patterns}},enabled);
+        if (FAILED(hr)) enabled(hr);
+    }
+
     void response(const QUrl &url, ICoreWebView2WebResourceResponseView *view)
     {
         if (!reply || !id || url != current || !view) return;
         int status = 0;
         if (FAILED(view->get_StatusCode(&status)) || (status >= 300 && status < 400)) return;
+        if (adjusted && status==200) return; // The actual 206 was checked before local delivery.
         httpStatus = status;
         ComPtr<ICoreWebView2HttpResponseHeaders> headers;
         LPWSTR raw = nullptr;
@@ -175,11 +305,30 @@ struct AttachmentDownload {
             headers->GetHeader(L"X-C2C-RETCODE", &raw);
         const QString serverCode = QString::fromWCharArray(raw ? raw : L"").trimmed();
         CoTaskMemFree(raw);
-        if (status == 200 && !WecomAttachment::businessError(serverCode)) {
-            raw = nullptr;
-            if (headers && SUCCEEDED(headers->GetHeader(L"Content-Encoding", &raw)) && raw)
-                gzip = QString::fromWCharArray(raw).trimmed().compare("gzip", Qt::CaseInsensitive) == 0;
-            CoTaskMemFree(raw);
+        if ((status == 200 || status == 206) && !WecomAttachment::businessError(serverCode)) {
+            const auto header = [&](LPCWSTR key) {
+                LPWSTR value = nullptr;
+                if (headers) headers->GetHeader(key,&value);
+                const auto text = QString::fromWCharArray(value ? value : L"").trimmed();
+                CoTaskMemFree(value);
+                return text;
+            };
+            const auto encoding = header(L"Content-Encoding").toLower();
+            if (status == 206) {
+                // A native Resume manages its own offset. Only publish its full, verified file.
+                if (retries && !partial) return;
+                if (!acceptRange(header(L"Content-Range"),encoding,header(L"ETag"))) {
+                    fail("invalid_file",QStringLiteral("分段范围或编码与请求不符，已停止续传。"));
+                    return;
+                }
+            } else {
+                partial = false; // A server ignoring Range must supply the entire file.
+                gzip = encoding=="gzip";
+            }
+            return;
+        }
+        if (end && status==416 && !WecomAttachment::businessError(serverCode)) {
+            fail("range_unsupported",QStringLiteral("下载节点不接受分段请求。"));
             return;
         }
         if (status == 401 || status == 403)
@@ -208,7 +357,8 @@ struct AttachmentDownload {
         INT64 total = -1;
         if ((url != current && url != initial) || FAILED(mimeResult)
             || mime == "text/html" || mime == "application/xhtml+xml"
-            || FAILED(incoming->get_TotalBytesToReceive(&total)) || !WecomAttachment::plausibleDownloadSize(total, expected, gzip)) {
+            || FAILED(incoming->get_TotalBytesToReceive(&total))
+            || (!WecomAttachment::plausibleDownloadSize(total,expected,gzip) && !(end && total==end-first))) {
             args->put_Cancel(TRUE);
             fail("invalid_file", QStringLiteral("下载地址、类型或大小与附件不符。"));
             return;
@@ -230,6 +380,11 @@ struct AttachmentDownload {
             fail("file_error", QStringLiteral("无法设置附件临时路径。"));
             return;
         }
+        if (first && partial && !adjusted) {
+            args->put_Cancel(TRUE);
+            fail("range_unsupported",QStringLiteral("浏览器无法按独立文件接收分段。"));
+            return;
+        }
         operation = incoming;
     }
 
@@ -237,7 +392,7 @@ struct AttachmentDownload {
     {
         if (!reply) return;
         const qint64 now = elapsed.elapsed();
-        if (now >= DiagnosticDownloads::FileTimeoutMs) {
+        if (now >= timeoutMs) {
             fail("wecom_timeout", QStringLiteral("单个附件下载超过 60 分钟。"));
             return;
         }
@@ -253,16 +408,42 @@ struct AttachmentDownload {
         }
         COREWEBVIEW2_DOWNLOAD_STATE state{};
         INT64 received = 0;
-        if (FAILED(operation->get_State(&state)) || FAILED(operation->get_BytesReceived(&received))
-            || state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED) {
-            fail("network_error", QStringLiteral("下载中断，请检查网络和可用空间。"));
-        } else if (received > expected || (state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED && !gzip && received != expected)) {
+        if (FAILED(operation->get_State(&state)) || FAILED(operation->get_BytesReceived(&received))) {
+            fail("network_error",QStringLiteral("无法获取附件下载状态。"));
+            return;
+        }
+        const auto size = partial ? end-first : expected;
+        if (state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED) {
+            COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON reason{};
+            BOOL resumable = FALSE;
+            operation->get_InterruptReason(&reason);
+            const bool network = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+                || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
+                || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
+                || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN;
+            if (end && (reason==COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE
+                     || reason==COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT)) {
+                fail("range_unsupported",QStringLiteral("浏览器无法处理分段下载。"));
+            } else if (now-lastProgressMs >= DiagnosticDownloads::FileIdleTimeoutMs) {
+                fail("wecom_timeout",QStringLiteral("附件下载连续 10 分钟没有进度。"));
+            } else if (network && !partial && retries<3 && SUCCEEDED(operation->get_CanResume(&resumable)) && resumable) {
+                if (!retryAt) retryAt = now + (1000 << retries);
+                if (now < retryAt) return;
+                ++retries;
+                retryAt = 0;
+                if (FAILED(operation->Resume())) fail("network_error",QStringLiteral("浏览器无法恢复下载。"));
+            } else {
+                fail(network ? "network_error" : "attachment_failed",QStringLiteral("下载中断，请检查网络和可用空间。"));
+            }
+        } else if (received > size || (state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED && !gzip && received != size)) {
             fail("invalid_file", QStringLiteral("下载内容长度与工单不符。"));
         } else if (state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED) {
-            finish({{"ok",true}});
+            finish({{"ok",true},{"partial",partial},{"validator",validator}});
         } else if (received > lastReceived) {
             lastReceived = received;
             lastProgressMs = now;
+            // Encoded bytes cannot be compared to the decoded size on the issue.
+            emit browser->attachmentProgress(received + (partial ? first : 0), gzip ? 0 : expected);
         } else if (now - lastProgressMs >= DiagnosticDownloads::FileIdleTimeoutMs) {
             fail("wecom_timeout", QStringLiteral("附件下载连续 10 分钟没有进度。"));
         }
@@ -301,6 +482,10 @@ struct WecomBrowser::Impl {
 WecomBrowser::WecomBrowser(QWidget *parent, const QString &profileDirectory) : QWidget(parent), d(new Impl)
 {
     d->profileDirectory = profileDirectory.isEmpty() ? defaultProfileDirectory() : profileDirectory;
+    // Peers may be created before the document page has initialized its WebView.
+    // Share one lock object even in that case. Acquisition stays lazy on the GUI thread.
+    d->profileLock = std::make_shared<QLockFile>(QDir(d->profileDirectory).filePath("reader.lock"));
+    d->profileLock->setStaleLockTime(0);
     setAttribute(Qt::WA_NativeWindow);
     setMinimumSize(480, 420);
 }
@@ -485,14 +670,9 @@ void WecomBrowser::initialize()
     if (profile.isEmpty() || !QDir().mkpath(profile)) {
         emit browserError(QStringLiteral("无法创建企业微信登录配置目录。")); return;
     }
-    if (!d->profileLock) {
-        auto lock = std::make_shared<QLockFile>(QDir(profile).filePath("reader.lock"));
-        lock->setStaleLockTime(0);
-        if (!lock->tryLock()) {
-            emit browserError(QStringLiteral("企业微信浏览器配置正在使用或无法锁定，请等待其他读取任务退出后再试。"));
-            return;
-        }
-        d->profileLock = std::move(lock);
+    if (!d->profileLock->isLocked() && !d->profileLock->tryLock()) {
+        emit browserError(QStringLiteral("企业微信浏览器配置正在使用或无法锁定，请等待其他读取任务退出后再试。"));
+        return;
     }
     d->initializing = true;
     qInfo().noquote() << "[WecomBrowser] environment-create browser=" << d->channel
@@ -574,7 +754,7 @@ void WecomBrowser::initialize()
                                     int status = 0;
                                     if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(details.GetAddressOf())))
                                         && SUCCEEDED(details->get_HttpStatusCode(&status)) && status > 0)
-                                        job.httpStatus = status;
+                                        job.httpStatus = job.adjusted ? 206 : status;
                                 }
                                 return S_OK;
                             }
@@ -867,7 +1047,14 @@ void WecomBrowser::runDataRequest(const QJsonObject &request, Reply reply)
 void WecomBrowser::downloadAttachment(const QUrl &url, const QString &name, const QString &temporaryPath,
                                       qint64 expected, DownloadReply reply)
 {
+    downloadAttachmentRange(url,name,temporaryPath,expected,0,0,DiagnosticDownloads::FileTimeoutMs,std::move(reply));
+}
+
+void WecomBrowser::downloadAttachmentRange(const QUrl &url, const QString &name, const QString &temporaryPath,
+                                            qint64 expected, qint64 first, qint64 end, int timeoutMs, DownloadReply reply)
+{
     if (!d->web || d->resetting || !d->sessionReady || (d->attachment && d->attachment->reply)
+        || first<0 || end>expected || (end ? first>=end : first!=0) || timeoutMs<=0
         || expected <= 0 || expected > WecomAttachment::MaxBytes || name.isEmpty()
         || !(WecomAttachment::document(url) || WecomAttachment::fileObject(url, name))) {
         reply(WecomAttachment::failure("document","invalid_attachment",QStringLiteral("个人会话或附件地址无效。")));
@@ -891,13 +1078,21 @@ void WecomBrowser::downloadAttachment(const QUrl &url, const QString &name, cons
                 QStringLiteral("无法启动企微附件下载，请更新 WebView2 Runtime。")));
             return;
         }
-        d->attachment.reset(new AttachmentDownload);
+        d->attachment.reset(new AttachmentDownload(this));
     }
     auto &job = *d->attachment;
     job.initial = job.current = url;
     job.name = name;
     job.path = temporaryPath;
     job.expected = expected;
+    job.first = first;
+    job.end = end;
+    job.timeoutMs = timeoutMs;
+    ++job.serial;
+    job.partial = job.adjusted = false;
+    job.validator.clear();
+    job.retries = 0;
+    job.retryAt = 0;
     job.id = 0;
     job.httpStatus = job.redirects = 0;
     job.gzip = false;
@@ -907,7 +1102,23 @@ void WecomBrowser::downloadAttachment(const QUrl &url, const QString &name, cons
     job.elapsed.start();
     job.timer.start(200);
     const auto address = url.toString(QUrl::FullyEncoded).toStdWString();
-    if (FAILED(d->web->Navigate(address.c_str())))
+    if (end) {
+        ComPtr<ICoreWebView2_2> web;
+        ComPtr<ICoreWebView2Environment> environment;
+        ComPtr<ICoreWebView2Environment2> factory;
+        ComPtr<ICoreWebView2WebResourceRequest> request;
+        const auto headers = QStringLiteral("Range: bytes=%1-%2\r\n").arg(first).arg(end-1).toStdWString();
+        if (FAILED(d->web.As(&web)) || FAILED(web->get_Environment(&environment))
+            || FAILED(environment.As(&factory))
+            || FAILED(factory->CreateWebResourceRequest(address.c_str(),L"GET",nullptr,headers.c_str(),&request))) {
+            job.fail("range_unsupported",QStringLiteral("浏览器无法发起分段请求。"));
+            return;
+        }
+        job.startRange(d->web.Get(),[web,request,&job] {
+            if (FAILED(web->NavigateWithWebResourceRequest(request.Get())))
+                job.fail("range_unsupported",QStringLiteral("浏览器无法发起分段请求。"));
+        });
+    } else if (FAILED(d->web->Navigate(address.c_str())))
         job.fail("network_error", QStringLiteral("无法发起附件请求。"));
 }
 

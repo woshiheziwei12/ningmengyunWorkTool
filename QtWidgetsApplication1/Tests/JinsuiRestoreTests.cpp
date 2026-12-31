@@ -69,6 +69,24 @@ void runJinsuiRestoreTests(const QString& output) {
     page.selectSoftware(32);
     require(page.findChild<JinsuiRestoreWidget*>("jinsuiRestorePage"), "GUI route");
     page.setAttribute(Qt::WA_DontShowOnScreen); page.resize(940, 640); page.ensurePolished();
+    if (qEnvironmentVariable("LOGICAL_TARGET_READ_ONLY") == "1") {
+        QTemporaryDir directory;
+        QFile testFile(directory.filePath("logical.001"));
+        const auto sampleBytes = fixture();
+        require(testFile.open(QIODevice::WriteOnly) && testFile.write(sampleBytes) == sampleBytes.size(), "write logical fixture");
+        testFile.close();
+        auto* child = page.findChild<JinsuiRestoreWidget*>();
+        page.findChild<QLineEdit*>("jinsuiSource")->setText(testFile.fileName());
+        QEventLoop loop;
+        bool selected = false;
+        QObject::connect(child, &JinsuiRestoreWidget::operationFinished, &loop,
+            [&](bool ok) { selected = ok; loop.quit(); });
+        QTimer::singleShot(60000, &loop, &QEventLoop::quit);
+        page.findChild<QPushButton*>("jinsuiAnalyze")->click();
+        loop.exec();
+        require(selected && page.findChild<QPushButton*>("jinsuiRestore")->isEnabled(), "logical restore chooses a live local server");
+        qInfo() << "PASS: logical rebuild auto-matched" << page.findChild<QComboBox*>("jinsuiTargetServer")->currentData();
+    }
     const auto source = qEnvironmentVariable("JINSUI_SAMPLE");
     JinsuiBackupAnalysis sample;
     if (!source.isEmpty()) {
@@ -91,6 +109,8 @@ void runJinsuiRestoreTests(const QString& output) {
         QFile reportFile(output + "/jinsui-analysis.json"); require(reportFile.open(QIODevice::WriteOnly), "report file");
         reportFile.write(QJsonDocument(report).toJson());
     }
+    page.show(); QApplication::processEvents();
+    page.resize(1000, qMax(880, page.minimumSizeHint().height()));
     page.grab().save(output + "/jinsui-restore.png");
     const auto database = qEnvironmentVariable("JINSUI_RESTORE_DATABASE");
     if (!database.isEmpty()) {

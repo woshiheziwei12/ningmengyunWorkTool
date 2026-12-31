@@ -7,6 +7,9 @@ import tempfile
 import os
 import sys
 import subprocess
+import shutil
+import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from pathlib import Path
 
@@ -19,7 +22,40 @@ from mitmproxy import http
 from mitmproxy.proxy.mode_servers import LocalRedirectorInstance
 
 
-def check_pipe(folder):
+def check_gui_pipe(folder):
+    # Use the real .NET reader, stdin writer and Python entry point together.
+    root = Path(__file__).parent.resolve()
+    tests = root / "obj" / "CaptureTests.exe"
+    if not tests.exists():
+        print("GUI PIPE SKIP: build with -Test first")
+        return
+    scratch = folder / "gui"
+    scratch.mkdir()
+    program = shutil.copy(tests, scratch)
+    wrapper = f"""
+import sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, {str(root)!r})
+import engine
+calls = []
+class Device:
+    def set_intercept(self, spec):
+        calls.append(spec)
+async def start(*args):
+    return Device()
+with patch('mitmproxy_rs.local.start_local_redirector', start):
+    engine.main(sys.argv[1:])
+assert len(calls) == 2 and calls[0].split(',')[0].isdecimal() and calls[1] == ''
+Path(__file__).with_suffix('.ok').touch()
+"""
+    (scratch / "engine.py").write_text(wrapper, encoding="utf-8")
+    subprocess.run([program, "--check-ready-pipe"], env=dict(os.environ, LOCALAPPDATA=str(scratch)),
+                   check=True, timeout=30)
+    assert (scratch / "engine.ok").exists()
+
+
+def check_pipe(folder, standby=False, cancel=False):
     # Same isolated interpreter and redirected streams as the GUI. The OS
     # redirector is substituted before any proxy instance is created.
     code = """
@@ -34,20 +70,42 @@ class Device:
 async def create(*args):
     return Device()
 with patch('mitmproxy_rs.local.start_local_redirector', create):
-    asyncio.run(engine.run(6100,11124))
-assert len(calls)==2 and calls[0].startswith("6100,11124,!") and calls[-1]=="", calls
+    engine.main(sys.argv[2:-1])
+if sys.argv[-1]=="cancel":
+    assert not calls, calls
+else:
+    assert len(calls)==2 and calls[0].startswith("6100,11124,!") and calls[-1]=="", calls
 """
     args = [sys.executable, "-I", "-B", "-u", "-c", code, str(Path(__file__).parent.resolve())]
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          env=dict(os.environ, LOCALAPPDATA=str(folder)), text=True) as proc:
+    args.extend(["--standby"] if standby else ["6100", "11124"])
+    args.append("cancel" if cancel else "start")
+    directory=folder/"pipe"
+    started=time.perf_counter()
+    with ThreadPoolExecutor(1) as reader, subprocess.Popen(
+            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=dict(os.environ, LOCALAPPDATA=str(directory)), text=True) as proc:
+        def message():
+            return reader.submit(proc.stdout.readline).result(timeout=12).strip()
         try:
-            assert proc.stdout.readline().strip() == "READY"
+            if standby:
+                assert message()=="LOADED"
+                assert not directory.exists() and proc.poll() is None
+                if not cancel:
+                    started=time.perf_counter()
+                    proc.stdin.write("6100 11124\n")
+                    proc.stdin.flush()
+            if not cancel:
+                assert message()=="READY"
+                print("PIPE PASS: %s -> READY %.1f ms (mock redirector)" %
+                      ("standby" if standby else "cold", (time.perf_counter()-started)*1000))
             proc.stdin.close()
             assert proc.wait(timeout=10)==0, proc.stderr.read()
+            if cancel:
+                assert not directory.exists() and not proc.stdout.read()
+                print("PIPE PASS: idle EOF without CA or redirector")
         finally:
             if proc.poll() is None:
                 proc.kill()
-    print("PIPE PASS: ready -> GUI pipe closed -> detached and exited")
 
 
 async def scope_test(folder):
@@ -197,4 +255,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         asyncio.run(asyncio.wait_for(test(Path(tmp)),20))
         asyncio.run(asyncio.wait_for(scope_test(Path(tmp)),15))
+        check_pipe(Path(tmp), standby=True, cancel=True)
+        check_pipe(Path(tmp), standby=True)
         check_pipe(Path(tmp))
+        check_gui_pipe(Path(tmp))

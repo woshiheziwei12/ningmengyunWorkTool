@@ -54,6 +54,8 @@ bool matchesLocalInstance(const QString& endpoint, const QString& host, const QS
 std::unique_ptr<Session> openLocalSession(const QString& endpoint);
 Catalog inspect(Target target, const QString& localInstance = QStringLiteral("."));
 // confirmed.databases contains only the explicitly selected databases.
+enum class Scope { Selected, EntireLocalInstance };
 Result removeSelected(const Catalog& confirmed, const Cancel& cancel = {}, const Progress& progress = {});
-Result removeSelected(Session& session, const Catalog& confirmed, const Cancel& cancel = {}, const Progress& progress = {});
+Result removeSelected(Session& session, const Catalog& confirmed, const Cancel& cancel = {}, const Progress& progress = {},
+    Scope scope = Scope::Selected);
 }

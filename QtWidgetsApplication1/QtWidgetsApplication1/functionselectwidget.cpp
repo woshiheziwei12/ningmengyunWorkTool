@@ -284,7 +284,7 @@ FunctionSelectWidget::FunctionSelectWidget(GlobalData *globalData, QWidget *pare
         QStringLiteral("调用本机 Access 2003，将 AIS、AIY、MDB 批量转换为 Jet 4.0"),
         Symbol::Database, "btnAccess2003Converter", "blue", QStringLiteral("本地工具"));
     addTool(20, QStringLiteral("恢复备份包"),
-        QStringLiteral("利信 LBK 转 MDB、企友 3E 控制库重建，恢复 BAK、用友 T3/T6、U8、畅捷通 T+、金蝶专业版、浪潮、新中大、航天金穗和速达备份。速达 3000 自动识别版本，速达 5000 支持 SDF 恢复并登记账套"),
+        QStringLiteral("利信 LBK 转 MDB、企友 3E 控制库重建，恢复 BAK、用友 T3/T6、U8、畅捷通 T+、金蝶专业版、浪潮、新中大、航天信息 A6、航天金穗和速达备份。速达 3000 自动识别版本，速达 5000 支持 SDF 恢复并登记账套"),
         Symbol::Restore, "btnBackupRestore", "gold", QStringLiteral("数据库工具"));
     addTool(21, QString::fromUtf8(u8"选择删除数据库"),
         QString::fromUtf8(u8"勾选本地或 211 实例中的数据库进行删除，支持全选"),
