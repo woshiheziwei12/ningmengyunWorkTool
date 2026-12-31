@@ -14,7 +14,7 @@ public:
                                        int serviceId,
                                        const QString &importerApiHost,
                                        const QString &environment = {},
-                                       int userId = 0);
+                                       int userId = 0, const QString &attachmentTaskId = {});
     // Finds a task uploaded under the requested environment, account and plan.
     static QJsonObject scopedTask(const QString &importId, const QString &environment, int userId, int serviceId);
     // Lists accepted tasks for the active scope, including this session's unsaved tasks.

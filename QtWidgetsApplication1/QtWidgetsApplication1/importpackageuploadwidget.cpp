@@ -9,6 +9,12 @@
 #include "httprequesthelper.h"
 #include "lemoncofighelper.h"
 
+#include "Common/packageattachments.h"
+#include <QTemporaryDir>
+#include <QSaveFile>
+#include <QUuid>
+#include <QCheckBox>
+#include <QLineEdit>
 #include <QComboBox>
 #include <QDir>
 #include <QDragEnterEvent>
@@ -217,6 +223,7 @@ void ImportPackageUploadWidget::setupUi()
     m_pDropLabel->setMinimumHeight(90);
     m_pDropLabel->setFrameShape(QFrame::StyledPanel);
     layout->addWidget(m_pDropLabel);
+    setupAttachments(layout, titleLayout);
 
     m_pStatusLabel = new QLabel(QStringLiteral("待上传"), this);
     m_pStatusLabel->setWordWrap(true);
@@ -248,6 +255,10 @@ void ImportPackageUploadWidget::setupUi()
     queryLayout->addWidget(m_pImportIdCombo, 1);
     queryLayout->addWidget(m_pBtnQueryResult);
     queryLayout->addWidget(m_pBtnStopQuery);
+    auto *retry = new QPushButton(QStringLiteral("附件补传"), this);
+    retry->setObjectName("btnRetryFromUpload");
+    queryLayout->addWidget(retry);
+    connect(retry, &QPushButton::clicked, this, [this] { emit retryRequested(selectedImportId()); });
     layout->addLayout(queryLayout);
 
     m_pLogEdit = new QTextEdit(this);
@@ -277,9 +288,249 @@ void ImportPackageUploadWidget::setupUi()
     connect(m_pResultPollTimer, &QTimer::timeout, this, &ImportPackageUploadWidget::pollImportResult);
 }
 
+void ImportPackageUploadWidget::setupAttachments(QVBoxLayout *layout, QHBoxLayout *title)
+{
+    m_attachments = new QCheckBox(QStringLiteral("同时上传附件"), this);
+    m_attachments->setObjectName("includePackageAttachments");
+    title->insertWidget(title->count()-1, m_attachments);
+    m_attachmentPanel = new QWidget(this);
+    auto *row = new QHBoxLayout(m_attachmentPanel);
+    row->setContentsMargins(0,0,0,0);
+    row->addWidget(new QLabel(QStringLiteral("附件缓存"),this));
+    m_cacheRoot = new QLineEdit(this);
+    m_cacheRoot->setPlaceholderText(QStringLiteral("自动查找 AttachmentMigration，或手动选择目录"));
+    row->addWidget(m_cacheRoot,1);
+    auto *browse = new QPushButton(QStringLiteral("选目录"), this);
+    auto *check = new QPushButton(QStringLiteral("预检查"), this);
+    m_partial = new QCheckBox(QStringLiteral("允许缺件"), this);
+    m_submitAttachments = new QPushButton(QStringLiteral("开始上传"), this);
+    m_submitAttachments->setObjectName("submitPackageAttachments");
+    m_submitAttachments->setProperty("flatGreen",true);
+    m_submitAttachments->setEnabled(false);
+    m_exportMissing = new QPushButton(QStringLiteral("导出缺失明细"),this);
+    row->addWidget(browse);
+    row->addWidget(check);
+    row->addWidget(m_partial);
+    row->addWidget(m_exportMissing);
+    row->addWidget(m_submitAttachments);
+    layout->addWidget(m_attachmentPanel);
+    m_attachmentPanel->hide();
+    m_partial->hide();
+    m_exportMissing->hide();
+    const QString original = m_pDropLabel->text();
+    const auto reset = [this] {
+        m_preview = {};
+        m_partial->setChecked(false);
+        m_partial->hide();
+        m_exportMissing->hide();
+        m_submitAttachments->setEnabled(false);
+    };
+    connect(m_attachments,&QCheckBox::toggled,this,[this,original,reset](bool enabled){
+        reset();
+        m_pendingZip.clear();
+        m_cacheRoot->clear();
+        m_attachmentPanel->setVisible(enabled);
+        m_pDropLabel->setText(enabled ? QStringLiteral("拖入账套 ZIP 或点击“选择压缩包”进行本地预检查，确认后再上传") : original);
+        m_pStatusLabel->setText(enabled ? QStringLiteral("等待选择账套 ZIP") : QStringLiteral("待上传"));
+    });
+    connect(m_cacheRoot,&QLineEdit::textChanged,this,[this,reset] {
+        reset();
+        m_pStatusLabel->setText(QStringLiteral("请重新预检查附件"));
+    });
+    connect(browse,&QPushButton::clicked,this,[this] {
+        const auto root = QFileDialog::getExistingDirectory(this,QStringLiteral("选择 AttachmentMigration 目录"),m_cacheRoot->text());
+        if (!root.isEmpty()) m_cacheRoot->setText(root);
+    });
+    connect(check,&QPushButton::clicked,this,[this] {
+        if (m_pendingZip.isEmpty()) onBrowseClicked();
+        else inspectAttachments(m_pendingZip,m_cacheRoot->text());
+    });
+    connect(m_partial,&QCheckBox::toggled,this,[this](bool enabled){
+        m_submitAttachments->setEnabled(m_preview.value("available").toInt()>0 && (enabled || m_preview.value("complete").toBool()));
+    });
+    connect(m_exportMissing,&QPushButton::clicked,this,[this] {
+        const auto path = QFileDialog::getSaveFileName(this,QStringLiteral("导出附件缺失明细"),"missing.json","JSON (*.json)");
+        if (path.isEmpty()) return;
+        QSaveFile file(path);
+        const auto bytes = QJsonDocument(m_preview.value("missingItems").toArray()).toJson();
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes)!=bytes.size() || !file.commit())
+            QMessageBox::warning(this,QStringLiteral("导出失败"),file.errorString());
+    });
+    connect(m_submitAttachments,&QPushButton::clicked,this,[this] {
+        if (m_preview.isEmpty() || m_pendingZip.isEmpty()) return;
+        const QString prompt = QStringLiteral("%1 · 套餐 %2\n%3\n将提交账套及 %4 份附件，缺失 %5 份。\n确认上传？")
+            .arg(lemoncofighelper::CurrentHttpEnvironment()).arg(m_pGlobalData->m_nServiceId)
+            .arg(QFileInfo(m_pendingZip).fileName()).arg(m_preview.value("available").toInt()).arg(m_preview.value("missing").toInt());
+        if (QMessageBox::question(this,QStringLiteral("确认上传"),prompt,QMessageBox::Yes|QMessageBox::No,QMessageBox::No)==QMessageBox::Yes)
+            startUpload(m_pendingZip);
+    });
+}
+
+void ImportPackageUploadWidget::inspectAttachments(const QString &zip,const QString &root,LocalToolServer::Reply reply)
+{
+    const QString folder = root.trimmed().isEmpty() ? PackageAttachments::beside(zip) : root;
+    if (!reply) {
+        m_pendingZip = zip;
+        m_cacheRoot->setText(QDir::toNativeSeparators(folder));
+        m_partial->setChecked(false);
+        m_submitAttachments->setEnabled(false);
+        m_exportMissing->hide();
+        m_partial->hide();
+        m_preview = {};
+        m_pDropLabel->setTextFormat(Qt::PlainText);
+        m_pDropLabel->setText(QFileInfo(zip).fileName()+QStringLiteral("\n仅在本机检查，尚未上传"));
+    }
+    setRunning(true,QStringLiteral("正在检查账套、附件归属和文件内容…"));
+    auto result = QSharedPointer<QJsonObject>::create();
+    auto *thread = QThread::create([result,zip,folder,reply] {
+        *result = PackageAttachments::run({{"action","inspect"},{"root",folder},{"input",zip},{"all",!reply}});
+    });
+    connect(thread,&QThread::finished,this,[this,result,reply] {
+        setRunning(false);
+        const bool ok = result->value("ok").toBool();
+        const auto data = result->value("summary").toObject();
+        const auto error = result->value("error").toString();
+        const QString message = ok ? QStringLiteral("预检查完成  ·  共 %1 份，可上传 %2 份，哈希复用 %3 份，缺失 %4 份%5")
+            .arg(data.value("total").toInt()).arg(data.value("available").toInt()).arg(data.value("reused").toInt())
+            .arg(data.value("missing").toInt()).arg(data.value("discovery")=="Complete"?QString():QStringLiteral("，原始采集未完成")) : error;
+        m_pStatusLabel->setText(message);
+        if (reply) {
+            reply(ok ? LocalToolServer::success(data) : LocalToolServer::error("attachment_invalid",error));
+            return;
+        }
+        m_preview = data;
+        m_partial->setVisible(ok && !data.value("complete").toBool() && data.value("available").toInt()>0);
+        m_exportMissing->setVisible(data.value("missing").toInt()>0);
+        m_submitAttachments->setEnabled(ok && data.value("complete").toBool());
+        QStringList lines{message};
+        for (const auto &item : data.value("missingItems").toArray()) {
+            if (lines.size()>30) break;
+            lines.append(QStringLiteral("缺失  ")+item.toObject().value("name").toString());
+        }
+        m_pLogEdit->setPlainText(lines.join('\n'));
+    });
+    connect(thread,&QThread::finished,thread,&QObject::deleteLater);
+    thread->start();
+}
+
+void ImportPackageUploadWidget::uploadAttachments(const ImportPackageUploadRequest &job, LocalToolServer::Reply reply)
+{
+    if (job.importerApiHost != primaryProfessionalImporterHost()) {
+        const QString reason = QStringLiteral("附件上传需使用当前登录环境的专业版主地址，避免财务包和附件发送至不同环境。");
+        if (reply) reply(LocalToolServer::error("importer_mismatch",reason));
+        else QMessageBox::warning(this,QStringLiteral("请核对导账地址"),reason);
+        return;
+    }
+    setRunning(true,QStringLiteral("正在核对原件并提交账套与附件，请勿重复上传…"));
+    auto result=QSharedPointer<QJsonObject>::create();
+    auto *thread=QThread::create([job,result] {
+        QTemporaryDir temp;
+        if (!temp.isValid()) { (*result)["error"]=QStringLiteral("无法创建临时目录");return; }
+        ImportPackageUploadResult finance;
+        const QJsonObject request{{"action","upload"},{"input",job.zipFilePath},{"root",job.attachmentRoot},
+            {"environment",job.environment},{"service",job.serviceId},{"user",job.userId},{"auth",job.accessToken},
+            {"importer",job.importerApiHost},{"partial",job.allowPartial},{"temp",temp.path()},{"expectedPlan",job.expectedPlan}};
+        *result = PackageAttachments::run(request,[&](const QJsonObject &meta) {
+            auto copy=job;
+            copy.originalZip=job.zipFilePath;
+            copy.zipFilePath=temp.filePath("financial.zip");
+            copy.attachmentTaskId=meta.value("taskId").toString();
+            copy.sourceAccount=meta.value("sourceAccount").toString();
+            copy.sourceSoftware=meta.value("software").toString();
+            if (QUuid(copy.attachmentTaskId).isNull() || copy.sourceAccount.isEmpty() || copy.sourceSoftware.toInt()<=0)
+                return QJsonObject{{"rejected",true}};
+            finance=ImportPackageUploader::upload(copy);
+            return QJsonObject{{"importId",finance.ok ? finance.importId : QString()},
+                               {"rejected",!finance.ok && !finance.acceptanceUnknown}};
+        });
+        if (finance.ok) {
+            (*result)["importId"]=finance.importId;
+            (*result)["historySaved"]=finance.historySaved;
+        } else if (!finance.errorMessage.isEmpty()) {
+            (*result)["error"]=finance.acceptanceUnknown ? QStringLiteral("财务受理未确认，请核对原任务后继续") : QStringLiteral("财务包提交失败，请核对当前环境及套餐");
+        }
+    });
+    connect(thread,&QThread::finished,this,[this,result,job,reply] {
+        setRunning(false);
+        const auto id=result->value("importId").toString();
+        const bool ok=result->value("ok").toBool() && !id.isEmpty();
+        if (!id.isEmpty()) selectSuccessfulUpload(id);
+        const QString message=ok ? QStringLiteral("财务包已受理，已收件 %1 份，最终结果请点击“查询结果”。").arg(result->value("received").toInt())
+            : result->value("error").toString(QStringLiteral("附件提交中断，请核对原任务"));
+        m_pStatusLabel->setText(message);
+        m_pLogEdit->setPlainText(message + (id.isEmpty()?QString():QStringLiteral("\nimportId  ")+id));
+        if (!reply && ok) { m_submitAttachments->setEnabled(false);m_preview={}; }
+        if (reply) {
+            result->remove("ok");
+            (*result)["environment"]=job.environment;
+            (*result)["importerAddress"]=job.importerApiHost;
+            (*result)["status"]=ok?"accepted":"incomplete";
+            reply(ok?LocalToolServer::success(*result):LocalToolServer::error("attachment_incomplete",message,*result));
+        }
+    });
+    connect(thread,&QThread::finished,thread,&QObject::deleteLater);
+    thread->start();
+}
+
+void ImportPackageUploadWidget::queryAttachments(const QString &taskId,QJsonObject financial,const QString &text)
+{
+    QUrl url;
+    QString error;
+    if (!lemoncofighelper::TryBuildUrl(m_currentQueryImporterApiHost,QStringLiteral("/api/attachment-migration/v1/results/query"),url,error)) {
+        finishResultQuery(QStringLiteral("无法解析附件结果地址"),text);
+        return;
+    }
+    QNetworkRequest request(url);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
+    CHttpRequestHelper::configureSsl(request);
+    request.setHeader(QNetworkRequest::ContentTypeHeader,"application/json");
+    const auto cookie=m_pGlobalData->m_strNingMengCookie.toUtf8();
+    request.setRawHeader("Authorization","Bearer "+cookie);
+    request.setRawHeader("Cookie","ningmengcookie="+cookie);
+    QJsonObject body{{"RequestId",QUuid::createUuid().toString(QUuid::WithoutBraces)},{"MachineId",QJsonValue::Null},
+        {"Items",QJsonArray{QJsonObject{{"TaskId",taskId},{"RoundNo",QJsonValue::Null}}}}};
+    auto *reply=CHttpRequestHelper::networkManager()->post(request,QJsonDocument(body).toJson(QJsonDocument::Compact));
+    m_pResultReply=reply;
+    connect(reply,&QNetworkReply::finished,reply,&QObject::deleteLater);
+    connect(reply,&QNetworkReply::finished,this,[this,reply,taskId,financial,text]() mutable {
+        if (m_pResultReply!=reply || !m_resultQueryRunning) return;
+        m_pResultReply=nullptr;
+        const auto envelope=QJsonDocument::fromJson(reply->readAll()).object();
+        const auto rows=envelope.value("Data").toObject().value("Items").toArray();
+        const auto row=rows.size()==1 ? rows.first().toObject() : QJsonObject{};
+        const auto status=row.value("Status").toString();
+        if (reply->error()!=QNetworkReply::NoError || envelope.value("Code")!="Ok" ||
+            QUuid(row.value("TaskId").toString())!=QUuid(taskId) ||
+            QUuid(row.value("ImportInfoId").toString())!=QUuid(m_currentQueryImportId) ||
+            !QStringList{"Waiting","Migrating","Succeeded","Partial","Failed"}.contains(status)) {
+            const auto message=QStringLiteral("财务结果已返回，附件结果未确认，请用原任务 ID 重查。");
+            finishResultQuery(message,text,LocalToolServer::error("attachment_query_failed",message,financial));
+            return;
+        }
+        const QString finance=financial.value("status").toString();
+        financial["financialStatus"]=finance;
+        financial["attachments"]=row;
+        const bool pending = status=="Waiting" || status=="Migrating" || !row.value("ResultConfirmed").toBool();
+        if (pending && !m_localQueryReply) {
+            scheduleNextResultPoll(QStringLiteral("财务已返回，附件仍在处理，10 秒后重查"));
+            return;
+        }
+        if (pending) { financial["status"]="running";financial["finished"]=false; }
+        else if (status=="Failed") financial["status"]="failed";
+        else if (finance=="succeeded" && (status=="Partial" || row.value("AccountingMode")!="Real")) financial["status"]="partial";
+        const QString detail = QStringLiteral("附件 %1 · %2，收件 %3，完成 %4，失败 %5")
+            .arg(status,row.value("AccountingMode").toString()).arg(row.value("ReceivedFileCount").toInt())
+            .arg(row.value("CompletedFileCount").toInt()).arg(row.value("FailedFileCount").toInt());
+        finishResultQuery(detail,text,LocalToolServer::success(financial));
+    });
+    QTimer::singleShot(15000,reply,[reply] { if (!reply->isFinished()) reply->abort(); });
+}
+
 void ImportPackageUploadWidget::setRunning(bool running, const QString &message)
 {
     setProperty("sessionBusysetRunning", running);
+    m_attachments->setEnabled(!running && !m_resultQueryRunning);
+    m_attachmentPanel->setEnabled(m_attachments->isEnabled());
     m_pBtnBrowse->setEnabled(!running);
     m_pBtnQueryResult->setEnabled(!running && !m_resultQueryRunning);
     m_pBtnBack->setEnabled(!running);
@@ -296,6 +547,8 @@ void ImportPackageUploadWidget::setQueryRunning(bool running, const QString &mes
     m_pBtnQueryResult->setEnabled(!running && !property("sessionBusysetRunning").toBool());
     m_pBtnStopQuery->setEnabled(running);
     m_pImportIdCombo->setEnabled(!running);
+    m_attachments->setEnabled(!running && !property("sessionBusysetRunning").toBool());
+    m_attachmentPanel->setEnabled(m_attachments->isEnabled());
     m_pImporterHostCombo->setEnabled(!running && m_pBtnBrowse->isEnabled());
     if (!message.isEmpty())
         m_pStatusLabel->setText(message);
@@ -311,14 +564,16 @@ void ImportPackageUploadWidget::handleLocalRequest(const QJsonObject &request, L
         return;
     }
     const QString action = request.value("action").toString();
-    const bool upload = action == "upload";
+    const bool inspect = action == "inspect";
+    const bool upload = action == "upload" || inspect;
     const bool target = action == "target";
     if (!upload && !target && action != "status" && action != "importing") {
-        failure("unsupported_action", QStringLiteral("本机导账接口支持 target、upload、status 和 importing。"));
+        failure("unsupported_action", QStringLiteral("本机导账接口支持 target、inspect、upload、status 和 importing。"));
         return;
     }
     QStringList allowed{"protocolVersion", "action", "environment"};
-    if (upload) allowed << "input" << "asName" << "asId" << "zipFileName" << "expectedImporter";
+    if (inspect) allowed << "input" << "attachmentRoot";
+    else if (upload) allowed << "attachmentRoot" << "allowPartialAttachments" << "input" << "asName" << "asId" << "zipFileName" << "expectedImporter";
     if (action == "status") allowed << "importId";
     if (action == "importing") allowed << "importerAddress";
     for (const auto &key : request.keys()) {
@@ -372,7 +627,15 @@ void ImportPackageUploadWidget::handleLocalRequest(const QJsonObject &request, L
             failure("file_error", QStringLiteral("请输入可读取的本机 ZIP 文件绝对路径。"));
             return;
         }
+        const auto root = request.value("attachmentRoot").toString();
+        if ((request.contains("attachmentRoot") && (root.trimmed().isEmpty() || !QDir::isAbsolutePath(root))) ||
+            (request.contains("allowPartialAttachments") && (!request.value("allowPartialAttachments").isBool() || root.isEmpty()))) {
+            failure("invalid_request",QStringLiteral("请指定本机附件缓存绝对路径。"));return;
+        }
+        if (inspect) { inspectAttachments(zip.absoluteFilePath(),root,std::move(reply));return; }
         ImportPackageUploadRequest job;
+        job.attachmentRoot = root;
+        job.allowPartial = request.value("allowPartialAttachments").toBool();
         job.zipFilePath = zip.absoluteFilePath();
         job.zipFileName = request.value("zipFileName").toString(zip.completeBaseName());
         if (job.zipFileName.trimmed().isEmpty() || job.zipFileName.contains('"') || job.zipFileName.contains('\r')
@@ -482,11 +745,21 @@ void ImportPackageUploadWidget::startUpload(const QString &zipPath)
     uploadRequest.serviceId = currentServiceId;
     uploadRequest.rewriteProServiceId = true;
     uploadRequest.serviceType = ImportPackageServiceType::Professional;
+    if (m_attachments->isChecked()) {
+        if (m_preview.isEmpty() || m_resultQueryRunning || m_cacheRoot->text().trimmed().isEmpty()) return;
+        uploadRequest.attachmentRoot=m_cacheRoot->text();
+        uploadRequest.allowPartial=m_partial->isChecked();
+        uploadRequest.expectedPlan=m_preview.value("plan").toString();
+    }
     beginUpload(uploadRequest);
 }
 
 void ImportPackageUploadWidget::beginUpload(const ImportPackageUploadRequest &uploadRequest, LocalToolServer::Reply reply)
 {
+    if (!uploadRequest.attachmentRoot.isEmpty()) {
+        uploadAttachments(uploadRequest,std::move(reply));
+        return;
+    }
     const int requestId = ++m_requestId;
     setRunning(true, QStringLiteral("正在后台上传压缩包..."));
     AppLogger::operation(QStringLiteral("后台上传压缩包任务启动 requestId=%1 path=%2")
@@ -552,8 +825,10 @@ void ImportPackageUploadWidget::onBrowseClicked()
         QString(),
         QStringLiteral("ZIP 压缩包 (*.zip)"));
 
-    if (!filePath.isEmpty())
-        startUpload(filePath);
+    if (!filePath.isEmpty()) {
+        if (m_attachments->isChecked()) inspectAttachments(filePath,m_cacheRoot->text());
+        else startUpload(filePath);
+    }
 }
 
 void ImportPackageUploadWidget::onBackClicked()
@@ -947,6 +1222,12 @@ void ImportPackageUploadWidget::handleImportResultResponse(const QString &import
         resultText = QString::fromUtf8(body);
     }
 
+    const auto task = m_pGlobalData ? ImportPackageHistory::scopedTask(importId,lemoncofighelper::CurrentHttpEnvironment(),
+        m_pGlobalData->m_nUserId,m_pGlobalData->m_nServiceId) : QJsonObject{};
+    if (!task.value("attachmentTaskId").toString().isEmpty() && (status=="succeeded" || status=="partial")) {
+        queryAttachments(task.value("attachmentTaskId").toString(),result,resultText);
+        return;
+    }
     finishResultQuery(QStringLiteral("导账结果已返回：") + importId, resultText, LocalToolServer::success(result));
 }
 
@@ -1031,7 +1312,10 @@ void ImportPackageUploadWidget::dropEvent(QDropEvent *event)
             event->setDropAction(Qt::CopyAction);
             event->accept();
             AppLogger::operation(QStringLiteral("拖入上传压缩包 path=%1").arg(QDir::toNativeSeparators(url.toLocalFile())));
-            startUpload(inputPath);
+            if (m_attachments->isChecked()) {
+                const auto root=m_cacheRoot->text().isEmpty()?PackageAttachments::beside(url.toLocalFile()):m_cacheRoot->text();
+                inspectAttachments(inputPath,root);
+            } else startUpload(inputPath);
             return;
         }
     }

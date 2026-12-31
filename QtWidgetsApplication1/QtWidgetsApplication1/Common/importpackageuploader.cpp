@@ -556,6 +556,19 @@ ImportPackageUploadResult ImportPackageUploader::upload(const ImportPackageUploa
         networkRequest.setRawHeader("Cookie", ("ningmengcookie=" + request.ningMengCookie).toUtf8());
 
     QHttpMultiPart *multiPart = new QHttpMultiPart(QHttpMultiPart::FormDataType);
+    if (!request.attachmentTaskId.isEmpty()) {
+        const auto field = [multiPart](const QString &key,const QString &value) {
+            QHttpPart part;
+            part.setHeader(QNetworkRequest::ContentDispositionHeader,
+                QStringLiteral("form-data; name=\"%1\"").arg(key));
+            part.setBody(value.toUtf8());
+            multiPart->append(part);
+        };
+        field("ImportAttachments","true");
+        field("AttachmentTaskId",request.attachmentTaskId);
+        field("AttachmentSourceSoftware",request.sourceSoftware);
+        field("AttachmentSourceAccountKey",request.sourceAccount);
+    }
     QHttpPart filePart;
     filePart.setHeader(QNetworkRequest::ContentTypeHeader, "application/octet-stream");
     filePart.setHeader(QNetworkRequest::ContentDispositionHeader,
@@ -616,7 +629,7 @@ ImportPackageUploadResult ImportPackageUploader::upload(const ImportPackageUploa
 
     if (reply->error() != QNetworkReply::NoError)
     {
-        result.acceptanceUnknown = result.httpStatus == 0 || result.httpStatus >= 500;
+        result.acceptanceUnknown = result.httpStatus < 400 || result.httpStatus == 408 || result.httpStatus >= 500;
         result.errorMessage = QStringLiteral("网络错误：") + reply->errorString();
         delete reply;
         return result;
@@ -626,7 +639,7 @@ ImportPackageUploadResult ImportPackageUploader::upload(const ImportPackageUploa
 
     if (result.httpStatus != 200)
     {
-        result.acceptanceUnknown = result.httpStatus >= 500;
+        result.acceptanceUnknown = result.httpStatus < 400 || result.httpStatus == 408 || result.httpStatus >= 500;
         result.errorMessage = QStringLiteral("接口返回 HTTP %1：%2")
             .arg(result.httpStatus)
             .arg(QString::fromUtf8(responseData).left(500));
@@ -664,12 +677,12 @@ ImportPackageUploadResult ImportPackageUploader::upload(const ImportPackageUploa
     result.ok = true;
     result.logs.append(QStringLiteral("上传成功，importId：") + result.importId);
     result.historySaved = ImportPackageHistory::recordSuccessfulUpload(
-        request.zipFilePath,
+        request.originalZip.isEmpty() ? request.zipFilePath : request.originalZip,
         result.importId,
         request.serviceId,
         importerApiHost,
         request.environment,
-        request.userId);
+        request.userId, request.attachmentTaskId);
     AppLogger::operation(QStringLiteral("账套压缩包上传成功 asId=%1 asName=%2 importId=%3")
         .arg(request.asId, asName, result.importId));
     return result;

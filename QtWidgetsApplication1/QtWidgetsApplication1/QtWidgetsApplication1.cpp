@@ -14,6 +14,7 @@
 #include "subjectcodeconflictwidget.h"
 #include "subjectcodeseparatorwidget.h"
 #include "importpackageuploadwidget.h"
+#include "attachmentretrypage.h"
 #include "subjectbalanceimportwidget.h"
 #include "allownullaatypewidget.h"
 #include "emptysubjectnamewidget.h"
@@ -381,6 +382,18 @@ QtWidgetsApplication1::QtWidgetsApplication1(GlobalData *globalData, QWidget *pa
     if (!packageEndpoint.isEmpty() && QStandardPaths::isTestModeEnabled())
         packageEndpoint += ".test." + QString::number(QCoreApplication::applicationPid());
     const QString dataDirectory = LemonWorkToolPaths::userDataDirectory();
+    m_retry = new AttachmentRetryPage(m_pGlobalData, this);
+    addToolPage(m_retry);
+    auto *retryServer = new LocalToolServer([this](const QJsonObject &req, LocalToolServer::Reply reply) {
+        if (!centralWidget()->isEnabled() || QApplication::activeModalWidget())
+            return reply(LocalToolServer::error("busy", QStringLiteral("工作台暂时不可用。")));
+        m_retry->handle(req, std::move(reply));
+    }, 600000, LocalToolServer::error("read_timeout", QStringLiteral("请求超时，请先查补传记录。")), this);
+    QString retryEndpoint = LocalToolEndpoint::name("Attachments");
+    if (!retryEndpoint.isEmpty() && QStandardPaths::isTestModeEnabled())
+        retryEndpoint += ".test." + QString::number(QCoreApplication::applicationPid());
+    if (!dataDirectory.isEmpty() && !retryServer->start(retryEndpoint, QDir(dataDirectory).filePath("DesktopBridge")))
+        AppLogger::warning(retryServer->errorText());
     auto *cloud = new CloudCommands(m_pGlobalData, [this](const QJsonObject &request, LocalToolServer::Reply reply) {
         ensureImportPackageUpload();
         m_pImportPackageUploadWidget->handleLocalRequest(request, std::move(reply));
@@ -880,6 +893,8 @@ void QtWidgetsApplication1::ensureImportPackageUpload()
     {
         m_pImportPackageUploadWidget = new ImportPackageUploadWidget(m_pGlobalData, this);
         addToolPage(m_pImportPackageUploadWidget);
+        connect(m_pImportPackageUploadWidget, &ImportPackageUploadWidget::retryRequested,
+            this, [this](const QString &id) { showRetry(true, id); });
         connect(m_pImportPackageUploadWidget, &ImportPackageUploadWidget::backToMain,
                 this, &QtWidgetsApplication1::onBackToMain);
     }
@@ -1028,8 +1043,25 @@ void QtWidgetsApplication1::showBackupRestore(int softwareId)
     showToolPage(m_pBackupRestoreWidget);
 }
 
+void QtWidgetsApplication1::showRetry(bool fromUpload, const QString &id)
+{
+    m_retryFromUpload = fromUpload;
+    updatePageHeader(QStringLiteral("附件补传"), QStringLiteral("查询原导入记录，补齐缺件或向单据新增附件"));
+    if (fromUpload) {
+        m_headerBack->setToolTip(QStringLiteral("返回上传专业版账套"));
+        m_headerBack->setAccessibleName(m_headerBack->toolTip());
+    }
+    m_retry->enter(id);
+    showToolPage(m_retry);
+}
+
 void QtWidgetsApplication1::onBackToMain()
 {
+    if (m_retryFromUpload && m_pStackedWidget->currentWidget() == m_toolContainers.value(m_retry)) {
+        updatePageHeader(QStringLiteral("上传专业版账套"), QStringLiteral("上传数据包并跟踪导入进度"));
+        showToolPage(m_pImportPackageUploadWidget);
+        return;
+    }
     showCategory(m_returnCategory);
 }
 
@@ -1053,6 +1085,11 @@ void QtWidgetsApplication1::onFunctionSelected(int functionId)
         const QString error = m_captureBridge->open();
         if (!error.isEmpty() && !error.contains(QStringLiteral("已取消")))
             QMessageBox::warning(this, QStringLiteral("网络抓包"), error);
+        return;
+    }
+    if (functionId == 33) {
+        m_returnCategory = m_pFunctionSelectWidget->currentCategory();
+        showRetry(false, {});
         return;
     }
     if (functionId != 7) {

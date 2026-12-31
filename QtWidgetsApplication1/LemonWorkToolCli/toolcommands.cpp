@@ -1,10 +1,12 @@
 ﻿#include "toolcommands.h"
+#include "Common/packageattachments.h"
 #include "Common/counterpartyconversion.h"
 #include "cliarguments.h"
 #include "cliresult.h"
 #include "Common/WecomBrowser.h"
 #include "Common/WecomDataOperation.h"
 #include "Common/WecomDocumentCatalog.h"
+#include "Common/WecomDocumentData.h"
 #include "Common/WecomDocumentReader.h"
 #include "Common/LocalToolEndpoint.h"
 #include "Common/DiagnosticDownloads.h"
@@ -12,6 +14,7 @@
 #include "Common/access2003converter.h"
 #include "Common/LixinBackupConverter.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QDialog>
 #include <QElapsedTimer>
@@ -20,8 +23,11 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QLocalSocket>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
+#include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QTextStream>
 #include <QThread>
 #include <QUuid>
@@ -37,6 +43,10 @@ constexpr int PackageQueryTimeoutMs = 35000;
 constexpr int PackageWaitTimeoutMs = 300000;
 constexpr int PackagePollIntervalMs = 3000;
 constexpr int BakWaitTimeoutMs = 310000;
+constexpr int DocumentTimeoutMs = 90000;
+// Leave headroom for Windows command-line quoting when passing JSON to the official CLI.
+constexpr int MaxDocumentPayloadChars = 12000;
+constexpr int WecomExpiredTokenCode = 853004;
 
 // Checks arguments for the new commands without changing older CLI callers.
 QString validateOptions(const CliArguments &args, const QStringList &flags, const QStringList &options)
@@ -70,7 +80,7 @@ CliResult localFailure(const QString &command, const QString &code, const QStrin
     else if (code == "response_too_large" || code == "invalid_response") exitCode = ExitDataError;
     else if (code == "tool_not_running" || code == "read_timeout" || code == "tool_disconnected"
         || code == "connection_failed" || code == "result_wait_timeout"
-        || code == "cleanup_state_unknown" || code == "operation_state_unknown" || code == "upload_state_unknown" || code == "restore_state_unknown")
+        || code == "cleanup_state_unknown" || code == "operation_state_unknown" || code == "upload_state_unknown" || code == "restore_state_unknown" || code == "write_state_unknown")
         exitCode = ExitNetworkError;
     return CliResult::failure(command, code.toUpper(), message, exitCode, details);
 }
@@ -194,6 +204,111 @@ CliResult runDiagnostics(const CliArguments &args)
     return callLocalTool(command,"Diagnostics",request,DiagnosticDownloads::CliTimeoutMs);
 }
 
+// Calls the official document API for ordinary documents using its separate authorization.
+CliResult runTextDocumentCommand(const QString &command, const QUrl &url, const QJsonObject &request)
+{
+    if (!WecomDocument::isEditorUrl(url) || url.host() != "doc.weixin.qq.com")
+        return localFailure(command, "invalid_url", QStringLiteral("请提供完整的企业微信正文文档 HTTPS 分享链接。"));
+
+    const QString action = request.value("action").toString();
+    const bool append = action == "append";
+    if (!append && action != "read")
+        return localFailure(command, "invalid_request", QStringLiteral("正文文档的 action 支持 read 或 append。"));
+    const QString inputKey = append ? "text" : "format";
+    for (auto it = request.constBegin(); it != request.constEnd(); ++it) {
+        if (it.key() != "url" && it.key() != "action" && it.key() != inputKey)
+            return localFailure(command, "invalid_request", QStringLiteral("正文文档请求包含不支持的字段。"));
+    }
+    const QString docId = url.path().section('/', 2, 2);
+    const QString format = request.value("format").toString("markdown");
+    const QString content = request.value("text").toString();
+    if (append && content.trimmed().isEmpty())
+        return localFailure(command, "invalid_request", QStringLiteral("append 需要提供非空的 text。"));
+    if (!append && request.contains("format") && (!request.value("format").isString()
+        || (format != "text" && format != "markdown")))
+        return localFailure(command, "invalid_request", QStringLiteral("format 支持 text 或 markdown。"));
+
+    const QJsonObject payload{{"docid", docId}, {append ? "content" : "content_type", append ? content : format}};
+    const auto json = QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    if (json.size() > MaxDocumentPayloadChars)
+        return localFailure(command, "invalid_request", QStringLiteral("发给企业微信的正文 JSON 参数最多 12000 个字符。"));
+
+    QString provider = qEnvironmentVariable("LEMON_WECOM_CLI");
+    if (provider.isEmpty()) {
+        const QString companion = QDir(QCoreApplication::applicationDirPath()).filePath("wecom-cli.exe");
+        provider = QFileInfo(companion).isFile() ? companion : QStandardPaths::findExecutable("wecom-cli.exe");
+    }
+    const QFileInfo executable(provider);
+    if (!executable.isAbsolute() || !executable.isFile() || executable.suffix().compare("exe", Qt::CaseInsensitive) != 0)
+        return localFailure(command, "file_error", QStringLiteral("缺少企业微信官方 wecom-cli.exe，请部署到工作助手 CLI 同目录，或设置 LEMON_WECOM_CLI 为其绝对路径。"));
+
+    // Keep downloads inside a temporary directory owned by this command.
+    QTemporaryDir output;
+    if (!output.isValid())
+        return localFailure(command, "file_error", QStringLiteral("无法创建正文操作的临时目录。"));
+    QProcess process;
+    process.setWorkingDirectory(output.path());
+    process.setStandardErrorFile(QProcess::nullDevice());
+    process.start(executable.absoluteFilePath(), {"doc", "contents", append ? "append" : "get",
+        "--json", json, "--output-dir", output.path()});
+    if (!process.waitForStarted(QueryTimeoutMs))
+        return localFailure(command, "file_error", QStringLiteral("无法启动企业微信官方 CLI。"));
+    process.closeWriteChannel();
+    if (!process.waitForFinished(DocumentTimeoutMs)) {
+        process.kill();
+        process.waitForFinished(QueryTimeoutMs);
+        return localFailure(command, append ? "write_state_unknown" : "read_timeout",
+            append ? QStringLiteral("追加请求超时，请先读取文档确认是否已写入再重试。")
+                   : QStringLiteral("等待企业微信返回正文超时。"));
+    }
+
+    const auto bytes = process.readAllStandardOutput();
+    if (bytes.size() > LocalToolEndpoint::MaxResponseBytes)
+        return localFailure(command, "response_too_large", QStringLiteral("企业微信正文响应超过 64 MiB。"));
+    const auto response = QJsonDocument::fromJson(bytes);
+    const auto result = response.object();
+    const auto error = result.value("error").toObject();
+    const QString errorType = error.value("type").toString();
+    const int upstreamCode = result.value("errcode").toInt(error.value("code").toInt());
+    // Official CLI 1.3.4 also wraps some authorization errors in UnknownError.
+    const bool wrappedAuthError = errorType == "UnknownError" && error.value("message").toString().startsWith("AuthError:");
+    if (errorType == "AuthError" || wrappedAuthError || upstreamCode == WecomExpiredTokenCode)
+        return localFailure(command, "auth_required", QStringLiteral("请确认企业微信官方 CLI 已通过 auth init 授权，并有文档访问权限。"),
+            {{"wecomCode", upstreamCode}});
+    if (!append && errorType == "NetworkError")
+        return localFailure(command, "connection_failed", QStringLiteral("无法连接企业微信正文服务，请检查网络。"),
+            {{"wecomCode", upstreamCode}});
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0
+        || !response.isObject() || result.contains("error") || upstreamCode != 0)
+        return localFailure(command, append ? "write_state_unknown" : "read_failed",
+            append ? QStringLiteral("未收到追加成功回执，请先读取文档确认是否已写入再重试。")
+                   : QStringLiteral("企业微信正文读取失败，请核对文档链接和访问权限。"),
+            {{"exitCode", process.exitCode()}, {"wecomCode", upstreamCode}});
+
+    if (append)
+        return CliResult::success(command, {{"documentId", docId}, {"appended", true}});
+
+    QString body = result.value("content").toString();
+    if (!result.value("content").isString()) {
+        const QString path = result.value("file_path").toString();
+        const QFileInfo file(QDir(output.path()).absoluteFilePath(path));
+        const QString directory = QFileInfo(output.path()).canonicalFilePath() + '/';
+        const QString canonical = file.canonicalFilePath();
+        QFile download(canonical);
+        if (path.isEmpty() || !file.isFile() || !canonical.startsWith(directory, Qt::CaseInsensitive)
+            || !download.open(QIODevice::ReadOnly))
+            return localFailure(command, "invalid_response", QStringLiteral("正文响应缺少可读取的内容。"));
+        const auto downloaded = download.read(LocalToolEndpoint::MaxResponseBytes + 1);
+        if (downloaded.size() > LocalToolEndpoint::MaxResponseBytes)
+            return localFailure(command, "response_too_large", QStringLiteral("企业微信正文响应超过 64 MiB。"));
+        if (download.error() != QFileDevice::NoError)
+            return localFailure(command, "file_error", QStringLiteral("无法读取企业微信下载的正文。"));
+        body = QString::fromUtf8(downloaded);
+    }
+    return CliResult::success(command, {{"documentId", docId}, {"format", format}, {"content", body},
+        {"name", result.value("name")}, {"version", result.value("version")}});
+}
+
 CliResult runDataCommand(const CliArguments &args)
 {
     const QString command = "wecom.data";
@@ -206,7 +321,16 @@ CliResult runDataCommand(const CliArguments &args)
     const auto bytes = input.read(LocalToolEndpoint::MaxEditorRequestBytes + 1);
     if (input.error() != QFileDevice::NoError || bytes.size() > LocalToolEndpoint::MaxEditorRequestBytes)
         return localFailure(command, "invalid_request", QStringLiteral("JSON 读取失败或超过 1 MiB。"));
-    const auto request = QJsonDocument::fromJson(bytes).object();
+    const auto inputJson = QJsonDocument::fromJson(bytes);
+    if (!inputJson.isObject())
+        return localFailure(command, "invalid_request", QStringLiteral("请输入 UTF-8 JSON 对象。"));
+    const auto request = inputJson.object();
+    const QUrl url(request.value("url").toString().trimmed(), QUrl::StrictMode);
+    if (url.path().startsWith("/doc/")) {
+        if (args.has("pipe-only"))
+            return localFailure(command, "invalid_request", QStringLiteral("--pipe-only 适用于智能表格。正文文档使用企业微信官方 CLI。"));
+        return runTextDocumentCommand(command, url, request);
+    }
     const QString invalid = WecomData::validate(request);
     if (!invalid.isEmpty()) return localFailure(command, "invalid_request", invalid);
     const QJsonObject frame{{"protocolVersion",LocalToolEndpoint::ProtocolVersion},{"action","data"},{"request",request}};
@@ -500,13 +624,85 @@ CliResult runCloudCommand(const CliArguments &args, const QString &command)
 }
 
 // Uploads or checks a professional ZIP via the active desktop workbench.
+const QStringList retryActions{"find","detect","inspect","documents","export","preview","apply","status"};
+
+QJsonObject retryHelp(const QString &op)
+{
+    const QMap<QString,QString> summaries{
+        {"find","按账套搜索当前账号历史，指定 --root 时仅查本机 ImportResults。"},
+        {"detect","校验导入 ID 并定位产品、任务和目标账套。"},
+        {"inspect","查询清单、缺件、可补传数量及本机请求记录。"},
+        {"documents","列出可关联单据，可用 --query 指定业务条件 JSON 文件。"},
+        {"export","导出原附件清单至新文件，不覆盖已有文件。"},
+        {"preview","只比较补传计划，返回变更和确认指纹 review，不上传文件。"},
+        {"apply","再次比对后执行补传。超时先查原请求，禁止盲目重试。"},
+        {"status","核对提交、入档及剩余缺件，以 confirmed 为准。"}};
+    QString usage="attachments "+op+" --http-env Pro|Dev2 [--product acc|aa|pro|proaa]";
+    QString example=".\\LemonWorkToolCli.exe attachments "+op+" --http-env Dev2";
+    QJsonObject opts{{"--http-env","必填，必须与当前工作台环境一致。"},{"--product","默认自动定位，历史查询默认 pro。"}};
+    if (op=="find") {
+        usage+=" [--match TEXT] [--root DIR]";
+        example+=" --match 示例";
+        opts["--match"]="账套名称片段、编号或导入 ID。"; opts["--root"]="包含 ImportResults 的本地部署目录。";
+    } else {
+        usage+=" --import-id ID"; example+=" --import-id 00000000-0000-0000-0000-000000000001";
+        opts["--import-id"]="原导入记录的 GUID。";
+    }
+    if (op=="documents") {usage+=" [--query FILE]"; opts["--query"]="单据条件 JSON。";}
+    if (op=="export") {usage+=" --output FILE";example+=" --output manifest.json";opts["--output"]="新建的 JSON 清单文件。";}
+    if (op=="preview" || op=="apply") {usage+=" --plan FILE";example+=" --plan retry.json";opts["--plan"]="本机补传计划 JSON 文件。";}
+    if (op=="apply") {usage+=" --review HASH";example+=" --review $preview.data.review"; opts["--review"]="本次 preview 返回的 review。";}
+    if (op=="status") {usage+=" --request-id ID";example+=" --request-id 00000000-0000-0000-0000-000000000002";opts["--request-id"]="补传请求 GUID，与 CLI 日志编号不同。";}
+    return {{"name","attachments "+op},{"summary",summaries.value(op)},{"usage",usage},{"options",opts},{"examples",QJsonArray{example}}};
+}
+
+CliResult runRetryCommand(const CliArguments &args,const QString &op)
+{
+    const QString command="attachments."+op;
+    QStringList options;
+    for (auto key : retryHelp(op)["options"].toObject().keys()) options<<key.mid(2);
+    auto problem=validateOptions(args,{},options);
+    if (!problem.isEmpty()) return localFailure(command,"invalid_request",problem);
+    const auto env=args.value("http-env");
+    if (env!="Dev2" && env!="Pro") return localFailure(command,"invalid_environment","请指定 --http-env Dev2 或 Pro。");
+    QJsonObject input{{"protocolVersion",LocalToolEndpoint::ProtocolVersion},{"action",op},{"environment",env}};
+    for (auto key:options) {
+        if(key=="http-env") continue;
+        QString value=args.value(key).trimmed();
+        if (!args.has(key) && (key=="query" || key=="match" || key=="root" || key=="product")) continue;
+        if (value.isEmpty()) return localFailure(command,"invalid_request","缺少 --"+key);
+        if(key=="output") continue;
+        if(key=="query") {
+            QFile file(value);
+            if(!file.open(QIODevice::ReadOnly) || file.size()>16384) return localFailure(command,"file_error","无法读取单据条件文件或超过 16 KiB。");
+            auto query=QJsonDocument::fromJson(file.readAll()).object();
+            if(query.isEmpty()) return localFailure(command,"invalid_request","单据条件应为 JSON 对象。");
+            input["query"]=query;
+            continue;
+        }
+        if(key=="root" || key=="plan") value=QFileInfo(value).absoluteFilePath();
+        input[key.replace("-id","Id")]=value;
+    }
+    auto result=callLocalTool(command,"Attachments",input,MaxTimeoutMs);
+    if(result.ok && op=="export") {
+        QFile file(args.value("output"));
+        auto bytes=QJsonDocument(result.data).toJson();
+        if(!file.open(QIODevice::WriteOnly|QIODevice::NewOnly)) return localFailure(command,"file_error","无法新建清单，确认路径可写且文件不存在。");
+        if(file.write(bytes)!=bytes.size() || !file.flush()) {file.remove();return localFailure(command,"file_error","写入清单失败。");}
+        result.data.remove("Files"); result.data["output"]=QFileInfo(file).absoluteFilePath();
+    }
+    return result;
+}
+
 CliResult runPackagesCommand(const CliArguments &args, const QString &command)
 {
     const bool upload = command == "packages.upload";
     const bool status = command == "packages.status";
-    const auto flags = status ? QStringList{"wait"} : QStringList{};
+    const bool inspect = command == "packages.inspect";
+    const auto flags = status ? QStringList{"wait"} : upload ? QStringList{"allow-partial-attachments"} : QStringList{};
     QStringList options{"http-env", "timeout-ms"};
-    if (upload) options << "input" << "as-name" << "as-id" << "zip-file-name" << "edition" << "expected-importer";
+    if (upload || inspect) options << "input" << "attachment-root";
+    if (upload) options << "as-name" << "as-id" << "zip-file-name" << "edition" << "expected-importer";
     if (status) options << "import-id";
     if (command == "packages.importing") options << "importer";
     const QString error = validateOptions(args, flags, options);
@@ -518,7 +714,7 @@ CliResult runPackagesCommand(const CliArguments &args, const QString &command)
 
     const bool wait = args.has("wait");
     bool validTimeout = false;
-    const int defaultTimeout = upload ? ReadTimeoutMs : (wait ? PackageWaitTimeoutMs : PackageQueryTimeoutMs);
+    const int defaultTimeout = (upload || inspect) ? ReadTimeoutMs : (wait ? PackageWaitTimeoutMs : PackageQueryTimeoutMs);
     const int timeout = args.value("timeout-ms", QString::number(defaultTimeout)).toInt(&validTimeout);
     if (!validTimeout || timeout < 1 || timeout > MaxTimeoutMs)
         return CliResult::failure(command, "ARGUMENT_ERROR", QStringLiteral("--timeout-ms 必须是 1 至 600000 的整数。"), ExitArgumentError);
@@ -526,14 +722,30 @@ CliResult runPackagesCommand(const CliArguments &args, const QString &command)
     QJsonObject request{{"protocolVersion", LocalToolEndpoint::ProtocolVersion}, {"environment", environment},
         {"action", command.section('.', -1)}};
     if (args.has("importer")) request["importerAddress"] = args.value("importer").trimmed();
-    if (!upload && !status) return callLocalTool(command, "Packages", request, timeout);
-    if (upload) {
+    if (!upload && !inspect && !status) return callLocalTool(command, "Packages", request, timeout);
+    if (upload || inspect) {
         const QString path = args.value("input");
         if (path.trimmed().isEmpty() || args.values("input").size() != 1)
             return CliResult::failure(command, "ARGUMENT_ERROR", QStringLiteral("请指定一个 --input ZIP 路径。"), ExitArgumentError);
         const QFileInfo zip(path);
         if (!zip.isFile() || !zip.isReadable() || zip.suffix().compare("zip", Qt::CaseInsensitive) != 0)
             return localFailure(command, "file_error", QStringLiteral("请选择可读取的 ZIP 文件。"));
+        const QString root = args.has("attachment-root") ? args.value("attachment-root") : PackageAttachments::beside(zip.absoluteFilePath());
+        if ((args.has("attachment-root") && (root.trimmed().isEmpty() || !QFileInfo(root).isDir())) ||
+            (args.has("allow-partial-attachments") && !args.has("attachment-root")))
+            return localFailure(command,"invalid_request",QStringLiteral("请提供有效的 --attachment-root 目录。"));
+        if (inspect) {
+            const auto r = PackageAttachments::run({{"action","inspect"},{"input",zip.absoluteFilePath()},
+                {"root",QFileInfo(root).absoluteFilePath()}}, {}, timeout);
+            if (!r.value("ok").toBool()) return localFailure(command,"attachment_invalid",r.value("error").toString());
+            auto summary = r.value("summary").toObject();
+            summary["environment"] = environment;
+            return CliResult::success(command,summary);
+        }
+        if (args.has("attachment-root")) {
+            request["attachmentRoot"] = QFileInfo(root).absoluteFilePath();
+            request["allowPartialAttachments"] = args.has("allow-partial-attachments");
+        }
         const QString edition = args.value("edition", "professional").toLower();
         if (edition != "professional" && edition != "pro")
             return CliResult::failure(command, "ARGUMENT_ERROR", QStringLiteral("此命令支持专业版账套 ZIP。"), ExitArgumentError);
@@ -828,7 +1040,7 @@ CliResult runAccessCommand(const CliArguments &args)
 
 QJsonArray toolCommandHelp()
 {
-    return {
+    QJsonArray help{
         QJsonObject{{"name", "auth cookie"}, {"usage", "auth cookie [--source session|desktop] [--reveal] [--http-env Pro|Dev2] [--timeout-ms MS]"},
             {"summary", QStringLiteral("读取 CLI 会话或后台工作台当前登录的柠檬云 Cookie。")},
             {"options", QJsonObject{{"--source", QStringLiteral("session 读取 CLI 登录会话（默认），desktop 读取当前工作台。")},
@@ -873,10 +1085,11 @@ QJsonArray toolCommandHelp()
             {"summary",QStringLiteral("在已运行的工作台打开当前账号的官方文档编辑器。直接传任意文档分享链接。")},
             {"examples",QJsonArray{"$link | .\\LemonWorkToolCli.exe wecom editor open --url-stdin"}}},
         QJsonObject{{"name","wecom data"},{"usage","wecom data (--input REQUEST.json | --input -) [--pipe-only]"},
-            {"summary",QStringLiteral("使用本人企微会话按 JSON 请求读取智能表格结构、分页读取记录或批量修改字段。写入后在独立页面重新读取核验。")},
-            {"options",QJsonObject{{"--input",QStringLiteral("UTF-8 JSON 文件或 -（标准输入）。包含 url、action（schema、read 或 write）和对应参数。")},
-                {"--pipe-only",QStringLiteral("仅连接运行中的桌面管道，跳过 CLI 图形界面初始化；工作台不在线时直接返回 TOOL_NOT_RUNNING。")}}},
-            {"examples",QJsonArray{".\\LemonWorkToolCli.exe wecom data --input request.json"}}},
+            {"summary",QStringLiteral("按文档链接读取或追加企业微信正文，也可查询智能表格结构、读写记录。正文使用企业微信官方 CLI 授权，智能表格使用桌面文档会话。")},
+            {"options",QJsonObject{{"--input",QStringLiteral("UTF-8 JSON 文件或 -（标准输入）。正文支持 read 和 append，智能表格支持 schema、read 和 write。")},
+                {"--pipe-only",QStringLiteral("智能表格仅连接运行中的桌面管道，跳过 CLI 图形界面初始化。工作台不在线时返回 TOOL_NOT_RUNNING。")}}},
+            {"examples",QJsonArray{".\\LemonWorkToolCli.exe wecom data --input request.json",
+                "$request | .\\LemonWorkToolCli.exe wecom data --input -"}}},
         QJsonObject{{"name", "wecom status"}, {"usage", "wecom status [--timeout-ms MS]"},
             {"summary", QStringLiteral("检查企业微信使用桌面接口还是独立读取模式。")},
             {"options", QJsonObject{{"--timeout-ms", QStringLiteral("等待上限，默认 5000 毫秒。")}}},
@@ -919,10 +1132,18 @@ QJsonArray toolCommandHelp()
                 {"--importer", QStringLiteral("工作助手当前环境下可选的专业版导账服务完整地址，默认使用该环境的主地址。")},
                 {"--timeout-ms", QStringLiteral("单次查询默认等待 35000 毫秒。")}}},
             {"examples", QJsonArray{".\\LemonWorkToolCli.exe packages importing --http-env Dev2"}}},
-        QJsonObject{{"name", "packages upload"}, {"usage", "packages upload --http-env Pro|Dev2 --input FILE [--expected-importer ADDRESS] [--timeout-ms MS] [--as-name NAME] [--as-id ID] [--zip-file-name NAME] [--edition professional]"},
+        QJsonObject{{"name", "packages inspect"}, {"usage","packages inspect --http-env Pro|Dev2 --input FILE [--attachment-root DIR] [--timeout-ms MS]"},
+            {"summary", QStringLiteral("离线核验账套 ZIP、附件归属、原件及摘要。不登录、不上传，complete 表示是否齐全。")},
+            {"options",QJsonObject{{"--http-env",QStringLiteral("计划使用的环境，仅作标记。")},{"--input",QStringLiteral("本地财务 ZIP。")},
+                {"--attachment-root",QStringLiteral("AttachmentMigration 根目录，省略时在 ZIP 同级或上一级查找。")},
+                {"--timeout-ms",QStringLiteral("默认 310000 毫秒。")}}},
+            {"examples",QJsonArray{".\\LemonWorkToolCli.exe packages inspect --http-env Dev2 --input 'D:\\ImportPackages\\账套.zip' --attachment-root 'D:\\AttachmentMigration'"}}},
+        QJsonObject{{"name", "packages upload"}, {"usage", "packages upload --http-env Pro|Dev2 --input FILE [--attachment-root DIR] [--allow-partial-attachments] [--expected-importer ADDRESS] [--timeout-ms MS] [--as-name NAME] [--as-id ID] [--zip-file-name NAME] [--edition professional]"},
             {"summary", QStringLiteral("用后台工作助手的当前登录会话提交专业版账套 ZIP，返回导入任务 ID。")},
             {"options", QJsonObject{{"--http-env", QStringLiteral("必填。Pro 为正式环境，Dev2 为测试环境，须与工具当前登录环境一致。")},
                 {"--input", QStringLiteral("要上传的本地 ZIP 文件。")},
+                {"--attachment-root", QStringLiteral("同时上传附件，指定 AttachmentMigration 根目录。")},
+                {"--allow-partial-attachments", QStringLiteral("明确允许只上传有原件的部分，须同时指定附件根目录。")},
                 {"--expected-importer", QStringLiteral("packages target 返回的完整地址。实际地址变化时拒绝上传。")},
                 {"--timeout-ms", QStringLiteral("CLI 等待受理响应的上限，默认 310000 毫秒。")},
                 {"--as-name", QStringLiteral("账套名称，默认 ZIP 文件名。")},
@@ -999,6 +1220,8 @@ QJsonArray toolCommandHelp()
             {"examples", QJsonArray{".\\LemonWorkToolCli.exe access convert --input 'D:\\input\\sample.mdb' --output-dir 'D:\\output'",
                 ".\\LemonWorkToolCli.exe access convert --input 'D:\\input\\batch' --output-dir 'D:\\output' --no-recursive"}}}
     };
+    for (const auto &op:retryActions) help.append(retryHelp(op));
+    return help;
 }
 
 CliResult runDesktopCookieCommand(const CliArguments &args)
@@ -1028,6 +1251,7 @@ CliResult runDesktopCookieCommand(const CliArguments &args)
 CliResult runToolCommand(const CliArguments &args)
 {
     const QString name = args.positionals().join(' ');
+    if (name.startsWith("attachments ") && retryActions.contains(name.mid(12))) return runRetryCommand(args,name.mid(12));
     if (name == "cloud list" || name == "cloud backup" || name == "cloud delete"
         || name == "balances catalog" || name == "balances upload" || name == "balances status")
         return runCloudCommand(args, args.commandPath());
@@ -1041,6 +1265,7 @@ CliResult runToolCommand(const CliArguments &args)
     if (name == "packages convert-counterparties") return runCounterpartyCommand(args);
     if (name == "packages target") return runPackagesCommand(args, "packages.target");
     if (name == "packages importing") return runPackagesCommand(args, "packages.importing");
+    if (name == "packages inspect") return runPackagesCommand(args, "packages.inspect");
     if (name == "packages upload") return runPackagesCommand(args, "packages.upload");
     if (name == "packages status") return runPackagesCommand(args, "packages.status");
     if (name == "db clear") return runDatabaseCommand(args,false);

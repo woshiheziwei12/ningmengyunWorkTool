@@ -31,6 +31,7 @@ public:
     void handleLocalRequest(const QJsonObject &request, LocalToolServer::Reply reply);
 
 signals:
+    void retryRequested(const QString &importId);
     void backToMain();
 
 protected:
@@ -54,6 +55,18 @@ private:
     };
 
     void setupUi();
+    void setupAttachments(class QVBoxLayout *layout, class QHBoxLayout *title);
+    void inspectAttachments(const QString &zip, const QString &root, LocalToolServer::Reply reply = {});
+    void uploadAttachments(const ImportPackageUploadRequest &request, LocalToolServer::Reply reply);
+    void queryAttachments(const QString &taskId, QJsonObject financial, const QString &text);
+    class QCheckBox *m_attachments = nullptr;
+    class QCheckBox *m_partial = nullptr;
+    class QLineEdit *m_cacheRoot = nullptr;
+    QWidget *m_attachmentPanel = nullptr;
+    QPushButton *m_submitAttachments = nullptr;
+    QPushButton *m_exportMissing = nullptr;
+    QJsonObject m_preview;
+    QString m_pendingZip;
     void queryImportingRecords(const QString &host, LocalToolServer::Reply complete);
     void startUpload(const QString &zipPath);
     void beginUpload(const ImportPackageUploadRequest &request, LocalToolServer::Reply reply = {});

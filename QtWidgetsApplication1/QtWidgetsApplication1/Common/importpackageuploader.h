@@ -16,6 +16,9 @@ enum class ImportPackageServiceType
 
 struct ImportPackageUploadRequest
 {
+    QString attachmentRoot, expectedPlan;
+    bool allowPartial = false;
+    QString attachmentTaskId, sourceAccount, sourceSoftware, originalZip;
     QString asId;
     QString asName;
     QString zipFileName;
