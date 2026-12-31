@@ -38,7 +38,7 @@ QString FunctionSelectWidget::categoryDescription(int category)
 int FunctionSelectWidget::categoryForFunction(int id)
 {
     switch (id) {
-    case 1: case 2: case 10: case 24: case 32: return 1;
+    case 1: case 2: case 10: case 24: case 32: case 33: return 1;
     case 5: case 6: case 9: case 13: case 16: case 17: case 29: return 2;
     case 11: case 12: case 14: case 15: case 23: return 3;
     case 3: case 18: case 19: case 20: case 21: case 22: case 25: case 26: case 27: return 4;
@@ -265,6 +265,9 @@ FunctionSelectWidget::FunctionSelectWidget(GlobalData *globalData, QWidget *pare
     addTool(10, QStringLiteral("上传专业版账套"),
         QStringLiteral("上传专业版压缩包并跟踪导入结果"),
         Symbol::Upload, "btnImportPackageUpload", "violet", QStringLiteral("云端任务"));
+    addTool(33, QStringLiteral("附件补传"),
+        QStringLiteral("按导入记录补齐缺件或为单据新增附件"),
+        Symbol::Upload, "btnAttachmentRetry", "violet", QStringLiteral("内部工具"));
     addTool(11, QStringLiteral("辅助核算补非必录"),
         QStringLiteral("补齐凭证辅助核算的非必录配置"),
         Symbol::Check, "btnAllowNullAaType", "green", QStringLiteral("本地工具"));

@@ -110,7 +110,7 @@ bool ImportPackageHistory::recordSuccessfulUpload(
     int serviceId,
     const QString &importerApiHost,
     const QString &environment,
-    int userId)
+    int userId, const QString &attachmentTaskId)
 {
     const QString trimmedImportId = importId.trimmed();
     if (trimmedImportId.isEmpty())
@@ -120,6 +120,7 @@ bool ImportPackageHistory::recordSuccessfulUpload(
     QJsonObject record;
     record.insert(QStringLiteral("importId"), trimmedImportId);
     record.insert(QStringLiteral("uploadTime"), QDateTime::currentDateTime().toString(Qt::ISODateWithMs));
+    if (!attachmentTaskId.isEmpty()) record["attachmentTaskId"] = attachmentTaskId;
     record.insert(QStringLiteral("fileName"), QFileInfo(zipPath).fileName());
     record.insert(QStringLiteral("serviceId"), serviceId);
     if (!environment.isEmpty() && userId > 0) {

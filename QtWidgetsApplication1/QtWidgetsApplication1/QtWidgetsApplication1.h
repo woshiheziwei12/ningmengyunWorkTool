@@ -20,6 +20,7 @@ class LocalToolServer;
 class BrowserLoginBridge;
 class SubjectCodeConflictWidget;
 class SubjectCodeSeparatorWidget;
+class AttachmentRetryPage;
 class ImportPackageUploadWidget;
 class SubjectBalanceImportWidget;
 class AllowNullAaTypeWidget;
@@ -114,6 +115,9 @@ private:
     void showSubjectCodeSeparator();
     void showImportPackageUpload();
     void ensureImportPackageUpload();
+    void showRetry(bool fromUpload, const QString &id);
+    AttachmentRetryPage *m_retry = nullptr;
+    bool m_retryFromUpload = false;
     void showSubjectBalanceImport();
     void showAllowNullAaType();
     void showCounterpartyConversion();

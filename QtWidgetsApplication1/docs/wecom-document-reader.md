@@ -2,6 +2,34 @@
 
 工作台 → 查询与会话 → 企业微信文档读写（功能 ID 28）。点击「在线读写」并粘贴文档链接即可在官方编辑器操作。也可以使用预填的当前表格链接。新链接无需加入清单，文档、子表、视图和单元格权限由当前扫码账号决定。
 
+编辑窗口默认在工作台所在屏幕居中打开，可拖动边缘调整大小，也可以最大化。官方网页随窗口扩展。
+
+## 通过 CLI 读写正文文档
+
+准备企业微信官方的 Windows 原生程序 `wecom-cli.exe`，放在 `LemonWorkToolCli.exe` 同目录或系统 PATH 中。也可以将 `LEMON_WECOM_CLI` 设置为它的绝对路径，优先使用该路径。通过 `npm install -g @wecom/cli` 安装时，原生程序在 npm 全局模块目录下的 `@wecom/cli-win32-x64/bin/wecom-cli.exe`。首次运行对应的 `wecom-cli auth init` 完成授权，并确认该身份具有目标文档的阅读或编辑权限。这份授权由官方 CLI 管理。正文命令无需启动工作台。安装与授权见[企业微信官方 CLI](https://github.com/WecomTeam/wecom-cli#快速开始)。
+
+| action | 请求字段 | 成功返回 |
+| --- | --- | --- |
+| `read` | `url`，可选 `format`，默认 `markdown`，也支持 `text` | `data.content`、`data.documentId`、`data.format`，有值时返回 `name` 和 `version` |
+| `append` | `url`、非空的 `text` | 官方接口确认后返回 `data.appended: true` 和 `data.documentId` |
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$link = Read-Host '粘贴企业微信正文链接'
+$request = @{ url = $link; action = 'read'; format = 'markdown' } | ConvertTo-Json -Compress
+$reply = $request | .\LemonWorkToolCli.exe wecom data --input - | ConvertFrom-Json
+if (-not $reply.ok) { throw $reply.error.message }
+$reply.data.content | Set-Content -Encoding UTF8 document.md
+```
+
+把以下结构保存为 UTF-8 的 `append.json`，用 `LemonWorkToolCli.exe wecom data --input append.json` 追加内容。
+
+```json
+{"url":"https://doc.weixin.qq.com/doc/EXAMPLE_ID","action":"append","text":"更新说明\n已核对本周内容。"}
+```
+
+追加保留现有正文。传给官方 CLI 的 JSON 参数上限为 12,000 字符。需要核对追加内容时再执行一次 `read`。遇到 `WRITE_STATE_UNKNOWN` 时，先读取确认是否已经追加，再决定是否重试，以免重复写入。
+
 ## AI 按记录和字段读写智能表格
 
 默认共用一份 WebView2 会话和加密登录备份，不按文档链接拆分 Cookie。「在线读写」打开期间每五秒尝试保存一次，关闭时再保存；智能表格读取或写入核验成功后也会保存，保存失败通过 `sessionSaved=false`、`sessionWarning` 提示，不把已成功的写入误报为失败。空 Cookie 结果不会覆盖原备份。扫码窗口关闭后保留浏览器宿主，原生窗口意外销毁时后台重建。
@@ -48,7 +76,7 @@ CLI JSON 顶层 `timings` 提供 `startupMs`（进入 main 后的初始化）、
 
 每次成功响应包含当前协作版本 `revision`，后续请求可传 `minRevision` 等待官方页面同步到该版本。文本字段用 `text`，其他字段用符合字段类型的原生 `value`。传 `"value": null` 可清除单元格，`"text": ""` 写入空文本。可将之前读取到的 `value` 放入 `expected`，其中 `null` 表示原值为空。原值检查发生在提交前，协同编辑期间仍可能有并发修改。成功写入返回 `verified: true`、核验的单元格数和实际变更数。多条记录按记录提交。如某条被拒绝，`PARTIAL_WRITE` 的 `details.submittedRecordIds` 给出已提交的记录。遇到 `PARTIAL_WRITE`、`WRITE_STATE_UNKNOWN` 或 `VERIFICATION_FAILED` 时，按原记录和字段 ID 重新读取后再决定是否重试。视图外、尚未加载或无权限的记录会返回对应错误。
 
-普通在线表格的结构化快照继续使用 `wecom read`。正文文档等其他类型可以在「在线读写」中打开编辑。记录 API 适配企业微信网页的智能表格编辑模型，网页升级后需要重新验证适配层。
+普通在线表格的结构化快照使用 `wecom read`。记录 API 适配企业微信网页的智能表格编辑模型，网页升级后需要重新验证适配层。
 
 ## 普通在线表格快照
 
